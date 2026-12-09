@@ -74,7 +74,6 @@ let DATA = [];
 let filteredData = [];
 let SIMULATED_TODAY = new Date(); // Holds current simulated calendar date
 let activeStatusFilter = 'all';
-const MASTER_PASSWORD = 'shrey@2711';
 const uploadingDocIds = new Set();
 
 // Setup LocalStorage or load defaults
@@ -1543,63 +1542,39 @@ window.addEventListener('click', (e) => {
 });
 
 // ==============================================
-// SECURITY LOCK & OTP GATEWAY CONTROLLER
+// SECURITY LOCK & OTP GATEWAY CONTROLLER (Legacy)
 // ==============================================
 function checkSecurityAccess() {
-  storage.setItem('MMC_SECURITY_SETUP', 'true');
-  storage.setItem('MMC_SECURITY_PASSWORD', MASTER_PASSWORD);
   const isSetup = storage.getItem('MMC_SECURITY_SETUP') === "true";
-  
-  if (!isSetup) {
-    // Silently pre-load the user details inside local settings!
-    storage.setItem('MMC_SECURITY_SETUP', 'true');
-    storage.setItem('MMC_SECURITY_EMAIL', 'shrey00557@gmail.com');
-    storage.setItem('MMC_SECURITY_PHONE', '9824500557');
-    storage.setItem('MMC_SECURITY_PASSWORD', 'Shrey@2711'); // Default Master Backup Unlock Key!
-    logActivity("🔑 Security initialized: Credentials loaded for shrey00557@gmail.com & 9824500557.", "info");
-  } else if (storage.getItem('MMC_SECURITY_PASSWORD') === 'Midasmoneycare@2026') {
-    // Upgrade existing default password to the new requested master key
-    storage.setItem('MMC_SECURITY_PASSWORD', 'Shrey@2711');
-    logActivity("🔑 Security updated: Master Backup Unlock Key changed to Shrey@2711.", "info");
+  if (!isSetup || !storage.getItem('MMC_SECURITY_PASSWORD')) {
+    return;
   }
-  
+
   const overlay = document.getElementById('securityOverlay');
+  if (!overlay) return;
   overlay.style.display = 'flex';
   document.getElementById('securityLockScreen').style.display = 'flex';
   document.getElementById('backupPasswordInput').value = '';
   setTimeout(() => document.getElementById('backupPasswordInput').focus(), 50);
-  
-  // Display masked credentials on the dispatch button!
-  const maskedEmail = "shr***57@gmail.com";
-  const maskedPhone = "******0557";
-  const maskedCredentialsLabel = document.getElementById('maskedCredentialsLabel');
-  if (maskedCredentialsLabel) maskedCredentialsLabel.textContent = `${maskedEmail} & ${maskedPhone}`;
-  
-  // Reset OTP input state
+
   backToOtpMethods();
 }
 
 function submitSecuritySetup() {
-  storage.setItem('MMC_SECURITY_SETUP', 'true');
-  storage.setItem('MMC_SECURITY_PASSWORD', MASTER_PASSWORD);
-  document.getElementById('securityOverlay').style.display = 'none';
-  showToast("Password access enabled successfully!");
-  return;
-  // Bypassed, but preserved for structural compatibility
   const email = document.getElementById('setupEmail').value.trim();
   const phone = document.getElementById('setupPhone').value.trim();
   const password = document.getElementById('setupPassword').value.trim();
-  
+
   if (!email || !phone || !password) {
     showToast("Please fill in all security configuration fields!", true);
     return;
   }
-  
+
   storage.setItem('MMC_SECURITY_SETUP', 'true');
   storage.setItem('MMC_SECURITY_EMAIL', email);
   storage.setItem('MMC_SECURITY_PHONE', phone);
   storage.setItem('MMC_SECURITY_PASSWORD', password);
-  
+
   document.getElementById('securityOverlay').style.display = 'none';
   showToast("Security Lock enabled successfully!");
 }
@@ -1607,100 +1582,6 @@ function submitSecuritySetup() {
 function sendAuthOTP(method) {
   showToast("OTP login is disabled. Use password access only.", true);
   return;
-  const otp = Math.floor(100000 + Math.random() * 900000);
-  window.ACTIVE_OTP = otp;
-  window.ACTIVE_OTP_TIME = Date.now();
-  
-  const regEmail = storage.getItem('MMC_SECURITY_EMAIL') || 'shrey00557@gmail.com';
-  const regPhone = storage.getItem('MMC_SECURITY_PHONE') || '9824500557';
-  
-  let sentRealEmail = false;
-  let sentRealSms = false;
-  
-  // 1. EmailJS (Real Email OTP)
-  const emailJsPublicKey = storage.getItem('MMC_EMAILJS_PUBLIC_KEY');
-  const emailJsServiceId = storage.getItem('MMC_EMAILJS_SERVICE_ID');
-  const emailJsTemplateId = storage.getItem('MMC_EMAILJS_TEMPLATE_ID');
-  
-  if (emailJsPublicKey && emailJsServiceId && emailJsTemplateId) {
-    try {
-      sentRealEmail = true;
-      emailjs.init(emailJsPublicKey);
-      emailjs.send(emailJsServiceId, emailJsTemplateId, {
-        to_email: regEmail,
-        otp_code: otp,
-        company_name: "Midas Money Care"
-      }).then(function() {
-        logActivity("📩 Real Email OTP sent successfully to shrey00557@gmail.com via EmailJS API.", "info");
-      }, function(err) {
-        console.error("EmailJS failed: ", err);
-        logActivity("❌ EmailJS failed to send real email. Fallback active.", "err");
-      });
-    } catch(ex) {
-      console.error("EmailJS init failed: ", ex);
-    }
-  }
-  
-  // 2. Twilio (Real SMS/WhatsApp OTP)
-  const twilioSid = storage.getItem('MMC_TWILIO_SID');
-  const twilioToken = storage.getItem('MMC_TWILIO_TOKEN');
-  const twilioNumber = storage.getItem('MMC_TWILIO_NUMBER');
-  
-  if (twilioSid && twilioToken && twilioNumber) {
-    try {
-      sentRealSms = true;
-      const url = `https://api.twilio.com/2010-04-01/Accounts/${twilioSid}/Messages.json`;
-      const auth = btoa(`${twilioSid}:${twilioToken}`);
-      const body = new URLSearchParams();
-      body.append('To', regPhone.startsWith('+') ? regPhone : '+91' + regPhone);
-      body.append('From', twilioNumber);
-      body.append('Body', `Midas Money Care verification code: ${otp}`);
-      
-      fetch(url, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Basic ${auth}`,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: body
-      }).then(response => {
-        if (response.ok) {
-          logActivity("📱 Real SMS OTP sent successfully to +919824500557 via Twilio REST API.", "info");
-        } else {
-          logActivity("❌ Twilio API returned error while sending SMS.", "err");
-        }
-      }).catch(err => {
-        console.error("Twilio request failed: ", err);
-      });
-    } catch(ex) {
-      console.error("Twilio send failed: ", ex);
-    }
-  }
-  
-  // Toast & Local Mode alert
-  document.getElementById('otpStatusAlert').textContent = `Verification OTP sent to your registered Email & Phone!`;
-  
-  // Trigger simulated fallback if no API keys configured
-  if (!sentRealEmail && !sentRealSms) {
-    showToast(`🔑 Local Mode OTP: ${otp}`, false);
-    setTimeout(() => {
-      alert(`🔑 SECURITY NOTIFICATION (Local Offline Mode)\n\nAn OTP verification code has been generated and dispatched to BOTH registered devices:\n📧 Email: shrey00557@gmail.com\n📱 Mobile: 9824500557\n\n👉 Code: ${otp}\n\n(Type this code in the input cells to unlock Midas Money Care. To trigger real messages, configure API keys in Settings).`);
-    }, 100);
-  } else {
-    showToast("Verification code dispatched to both channels!");
-  }
-  
-  // Toggle screens
-  document.getElementById('otpMethodsBlock').style.display = 'none';
-  document.getElementById('otpInputBlock').style.display = 'flex';
-  
-  // Clear cell inputs & focus
-  for (let i = 1; i <= 6; i++) {
-    const cell = document.getElementById(`otpCell${i}`);
-    cell.value = '';
-    cell.disabled = false;
-  }
-  document.getElementById('otpCell1').focus();
 }
 
 function handleOtpCellInput(input, index) {
@@ -1796,7 +1677,7 @@ function backToOtpMethods() {
 // Security API Settings Modal controls
 function openSecuritySettingsModal() {
   // Load owner details
-  document.getElementById('settingsOwnerPassword').value = storage.getItem('MMC_SECURITY_PASSWORD') || MASTER_PASSWORD;
+  document.getElementById('settingsOwnerPassword').value = storage.getItem('MMC_SECURITY_PASSWORD') || '';
   
   // Load credentials
   
@@ -1818,14 +1699,14 @@ function openSecuritySettingsModal() {
 
 function saveSecuritySettings() {
   const password = document.getElementById('settingsOwnerPassword').value.trim();
-  
-  if (password !== MASTER_PASSWORD) {
-    showToast("Master password must remain shrey@2711.", true);
+
+  if (!password) {
+    showToast("Please enter a valid security password.", true);
     return;
   }
-  
+
   // Save credentials
-  storage.setItem('MMC_SECURITY_PASSWORD', MASTER_PASSWORD);
+  storage.setItem('MMC_SECURITY_PASSWORD', password);
   
   // Save Firebase Config
   const fbEnabled = document.getElementById('settingsFirebaseEnabled').checked;

@@ -10,8 +10,6 @@
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <!-- SheetJS Library for Excel Import/Export -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-<!-- EmailJS Browser SDK for Real Email OTP delivery -->
-<script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js"></script>
 <!-- Firebase Web Compat SDKs for Free Cloud Sync -->
 <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
@@ -1309,9 +1307,9 @@
     <div class="nav-group">
       <span class="nav-title">Target Register Year</span>
       <select class="select-pill" id="targetYearFilter" onchange="currentPage = 1; applyFiltersAndStats()" style="width: 100%;">
-        <option value="all">All Years</option>
+        <option value="all" selected>All Years</option>
         <option value="2025">2025 Fiscal</option>
-        <option value="2026" selected>2026 Fiscal</option>
+        <option value="2026">2026 Fiscal</option>
         <option value="2027">2027 Fiscal</option>
         <option value="2028">2028 Fiscal (Leap)</option>
       </select>
@@ -1915,7 +1913,7 @@ if (typeof firebase !== 'undefined') {
 // AUTO-CACHE BUSTER & APP INITIALIZATION
 // =====================================================
 // Auto-Cache Buster Version Verification
-const CURRENT_VERSION = "1.8.8";
+const CURRENT_VERSION = "1.9.0";
 
 (async function checkAndBustCache() {
   if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1" || window.location.protocol === "file:") {
@@ -1958,6 +1956,11 @@ let initialLoadCompleted = false;
 let currentPage = 1;
 const rowsPerPage = 10;
 const uploadingDocIds = new Set();
+let isBulkRestoring = false;
+let cloudUnsubscribe = null;
+
+const DEFAULT_WA_TEMPLATE = `Dear {name},\n\nThis is a friendly reminder that the insurance for your vehicle {vehicle} ({plate}) {expiry_status}.\n\n🚗 Vehicle: {vehicle}\n🔖 Plate Number: {plate}\n🏢 Provider: {insurance}\n📅 Expiry Date: {expiry}\n\nRemarks/Notes: {remarks}\n\nPlease renew at your earliest convenience to avoid penalties.\n\nThank you for choosing us!`;
+const DEFAULT_BDAY_TEMPLATE = `Dear {name},\n\nWishing you a very Happy Birthday! 🎂🎉\nMay this year bring you abundant joy, good health, and success in everything you do.\n\nBest wishes from Midas Money Care! 💐`;
 
 // Setup LocalStorage or load defaults
 // Setup IndexedDB Permanent Database
@@ -1968,6 +1971,216 @@ let dbInstance;
 
 function generateUniqueId() {
   return 'MMC_' + Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 9).toUpperCase();
+}
+
+function getLocalTodayStr(d = new Date()) {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function normalizeDateString(val) {
+  if (!val && val !== 0) return '';
+  const str = String(val).trim();
+  if (!str || str === '—' || str === '-' || str.toLowerCase() === 'n/a') return '';
+
+  // ISO format YYYY-MM-DD or YYYY-MM-DDTHH:mm...
+  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  // Legacy DD-MM-YYYY or DD/MM/YYYY format
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const d = Number(dmyMatch[1]);
+    const m = Number(dmyMatch[2]);
+    const y = Number(dmyMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  // Fallback parse (e.g. "09 Dec 2025")
+  const parsed = new Date(str);
+  if (!isNaN(parsed.getTime())) {
+    return getLocalTodayStr(parsed);
+  }
+  return str;
+}
+
+function parseLocalDate(dateStr) {
+  const normalized = normalizeDateString(dateStr);
+  if (!normalized) return null;
+  const parts = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (parts) {
+    const d = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]));
+    d.setHours(0, 0, 0, 0);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const fallback = new Date(normalized);
+  if (isNaN(fallback.getTime())) return null;
+  fallback.setHours(0, 0, 0, 0);
+  return fallback;
+}
+
+function safeJsonParse(raw, fallback) {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw, (key, value) => {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        return undefined;
+      }
+      return value;
+    });
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function getWaSentSet() {
+  const parsed = safeJsonParse(storage.getItem('waSent') || '[]', []);
+  return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+}
+
+function sanitizeSafeUrl(url) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(String(url).trim(), window.location.href);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
+
+function sanitizeDataImageUrl(url) {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  return /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(trimmed) ? trimmed : '';
+}
+
+function sanitizeSpreadsheetCell(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') return val;
+  const str = String(val);
+  if (/^[\s]*[=+\-@\t\r]/.test(str)) {
+    return "'" + str;
+  }
+  return str;
+}
+
+function sanitizeImportedDoc(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  const clean = {
+    name: String(doc.name || 'Document'),
+    type: String(doc.type || '')
+  };
+  if (typeof doc.data === 'string' && doc.data.startsWith('data:')) {
+    clean.data = doc.data;
+  }
+  if (typeof doc.url === 'string') {
+    const safeUrl = sanitizeSafeUrl(doc.url);
+    if (safeUrl) clean.url = safeUrl;
+  }
+  if (doc.isMultiPage && Array.isArray(doc.pages)) {
+    clean.isMultiPage = true;
+    clean.pages = doc.pages
+      .filter(p => p && typeof p === 'object' && typeof p.data === 'string')
+      .map(p => ({
+        data: p.data,
+        width: Number(p.width) || 800,
+        height: Number(p.height) || 1000
+      }));
+  }
+  if (doc.isMultiPageCloud) clean.isMultiPageCloud = true;
+  if (doc.localOnly) clean.localOnly = true;
+  return clean;
+}
+
+function normalizeBackupRecord(raw, seenIds = null) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const rawId = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : '';
+  let id = rawId || generateUniqueId();
+  if (seenIds) {
+    if (seenIds.has(id)) {
+      id = generateUniqueId();
+    }
+    seenIds.add(id);
+  }
+
+  const pick = (...keys) => {
+    for (const k of keys) {
+      if (raw[k] !== undefined && raw[k] !== null && String(raw[k]).trim() !== '') {
+        return raw[k];
+      }
+    }
+    return '';
+  };
+
+  const name = String(pick('name', 'NAME', 'client_name', 'Client Name') || '').trim();
+  const vehicle = String(pick('vehicle', 'VEHICAL', 'VEHICLE', 'vehicle_model', 'Vehicle') || '').trim();
+  const plateRaw = pick('plate', 'NUMBER PLATE', 'PLATE', 'reg_no');
+  const plate = plateRaw ? formatPlateNumber(plateRaw) : '';
+  const insurance = String(pick('insurance', 'INSURANCE', 'provider', 'insurer') || '').trim();
+  const policyNo = String(pick('policy_no', 'POLICY NO.', 'POLICY NO', 'policyNo') || '').trim();
+  const startDate = normalizeDateString(pick('start_date', 'START DATE', 'startDate'));
+  const endDate = normalizeDateString(pick('end_date', 'END DATE', 'expiry_date', 'expiry', 'endDate'));
+  const dob = normalizeDateString(pick('dob', 'DOB', 'date_of_birth'));
+  const rawAmt = pick('amount', 'PREMIUM AMOUNT', 'premium', 'AMOUNT');
+  const parsedAmt = rawAmt === '' || rawAmt === '—' ? '' : (isNaN(Number(rawAmt)) ? '' : Number(rawAmt));
+  const phoneRaw = pick('phone', 'CONTACT NO.', 'CONTACT NO', 'mobile', 'PHONE');
+  const phone = phoneRaw !== '' ? String(phoneRaw).trim() : '';
+  const notesRaw = pick('notes', 'REMARKS', 'remarks', 'NOTES');
+  const notes = notesRaw === '—' ? '' : String(notesRaw || '').trim();
+
+  const policyDoc = sanitizeImportedDoc(raw.policy_doc);
+  let kycDocs = [];
+  if (Array.isArray(raw.kyc_docs)) {
+    kycDocs = raw.kyc_docs.map(sanitizeImportedDoc).filter(Boolean);
+  } else if (raw.kyc_doc) {
+    const singleKyc = sanitizeImportedDoc(raw.kyc_doc);
+    if (singleKyc) kycDocs = [singleKyc];
+  }
+
+  const normalized = {
+    id,
+    name,
+    vehicle,
+    plate,
+    insurance,
+    policy_no: policyNo,
+    start_date: startDate,
+    end_date: endDate,
+    amount: parsedAmt,
+    phone,
+    notes,
+    dob,
+    policy_doc: policyDoc,
+    kyc_docs: kycDocs,
+    kyc_doc: kycDocs.length > 0 ? kycDocs[0] : null
+  };
+  if (raw._synced) normalized._synced = true;
+  return normalized;
+}
+
+function extractBackupRecords(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === 'object') {
+    for (const key of ['policies', 'records', 'data', 'ledger']) {
+      if (Array.isArray(parsed[key])) return parsed[key];
+    }
+  }
+  return null;
 }
 
 function initDatabase() {
@@ -1993,32 +2206,29 @@ function initDatabase() {
     // Fallback to localStorage if blocked
     const fallbackData = storage.getItem('insurance_ledger');
     if (fallbackData) {
-      try { DATA = JSON.parse(fallbackData); } catch(ex) { DATA = []; }
+      const parsed = safeJsonParse(fallbackData, []);
+      DATA = Array.isArray(parsed) ? parsed.map(r => normalizeBackupRecord(r)).filter(Boolean) : [];
     } else {
       DATA = [];
     }
+    populateYearFilter();
     applyFiltersAndStats();
   };
 
   // Always initialize simulator to the actual current local date on startup
   const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const todayStr = `${year}-${month}-${day}`;
+  const todayStr = getLocalTodayStr(d);
 
   document.getElementById('dateSimulator').value = todayStr;
-  SIMULATED_TODAY = new Date(d);
-  SIMULATED_TODAY.setHours(0,0,0,0);
+  SIMULATED_TODAY = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  SIMULATED_TODAY.setHours(0, 0, 0, 0);
 
   // Set default message template if not set
   if (!storage.getItem('whatsapp_template')) {
-    const defaultTemplate = `Dear {name},\n\nThis is a friendly reminder that the insurance for your vehicle {vehicle} ({plate}) {expiry_status}.\n\n🚗 Vehicle: {vehicle}\n🔖 Plate Number: {plate}\n🏢 Provider: {insurance}\n📅 Expiry Date: {expiry}\n\nRemarks/Notes: {remarks}\n\nPlease renew at your earliest convenience to avoid penalties.\n\nThank you for choosing us!`;
-    storage.setItem('whatsapp_template', defaultTemplate);
+    storage.setItem('whatsapp_template', DEFAULT_WA_TEMPLATE);
   }
   if (!storage.getItem('birthday_template')) {
-    const defaultBirthdayTemplate = `Dear {name},\n\nWishing you a very Happy Birthday! 🎂🎉\nMay this year bring you abundant joy, good health, and success in everything you do.\n\nBest wishes from Midas Money Care! 💐`;
-    storage.setItem('birthday_template', defaultBirthdayTemplate);
+    storage.setItem('birthday_template', DEFAULT_BDAY_TEMPLATE);
   }
 }
 
@@ -2030,23 +2240,21 @@ function loadAllRecordsFromDB() {
   const localData = storage.getItem('insurance_ledger');
   if (localData) {
     try {
-      const parsed = JSON.parse(localData);
-      if (parsed && parsed.length > 0) {
+      const parsed = safeJsonParse(localData, []);
+      if (Array.isArray(parsed) && parsed.length > 0) {
         logActivity(`🗄️ One-time Migration: Transferring ${parsed.length} records to permanent database...`, "info");
-        let migratedCount = 0;
-        parsed.forEach(item => {
+        parsed.forEach(rawItem => {
+          const item = normalizeBackupRecord(rawItem);
+          if (!item) return;
           item.id = generateUniqueId();
-          const req = store.add(item);
-          req.onsuccess = function() {
-            migratedCount++;
-            if (migratedCount === parsed.length) {
-              logActivity(`✅ Migration Complete: safely stored ${parsed.length} client files permanently!`, "info");
-              storage.removeItem('insurance_ledger');
-              loadAllRecordsFromDB(); // reload properly
-            }
-          };
+          store.put(item);
         });
-        return; // wait for migration callback
+        transaction.oncomplete = function() {
+          logActivity(`✅ Migration Complete: safely stored ${parsed.length} client files permanently!`, "info");
+          storage.removeItem('insurance_ledger');
+          loadAllRecordsFromDB();
+        };
+        return; // wait for migration transaction
       }
     } catch(e) {
       console.error("Migration failed: ", e);
@@ -2058,35 +2266,51 @@ function loadAllRecordsFromDB() {
   req.onsuccess = function(e) {
     const rawData = e.target.result || [];
     let hasMigration = false;
+    const seenIds = new Set();
 
-    // Migrate any legacy numeric IDs to string IDs
+    // Migrate any legacy numeric IDs to string IDs and normalize records
+    const normalizedData = [];
     rawData.forEach(item => {
-      if (typeof item.id === 'number') {
-        const oldId = item.id;
-        item.id = String(oldId);
-        store.put(item);
+      const hadNumericId = typeof item.id === 'number';
+      const oldId = item.id;
+      const norm = normalizeBackupRecord(item, seenIds);
+      if (!norm) return;
+      if (hadNumericId) {
+        store.put(norm);
         store.delete(oldId);
         hasMigration = true;
       }
+      normalizedData.push(norm);
     });
 
     if (hasMigration) {
-      logActivity("🗄️ Database migration: converted legacy record numeric IDs to string IDs", "info");
-      loadAllRecordsFromDB(); // Reload updated records
+      transaction.oncomplete = function() {
+        logActivity("🗄️ Database migration: converted legacy record numeric IDs to string IDs", "info");
+        loadAllRecordsFromDB();
+      };
       return;
     }
 
-    DATA = rawData;
+    DATA = normalizedData;
+    populateYearFilter();
     applyFiltersAndStats();
 
     // Cloud Sync pull check
     const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
     if (isCloudEnabled && initFirebase()) {
+      if (cloudUnsubscribe) {
+        try { cloudUnsubscribe(); } catch(unsubErr) {}
+        cloudUnsubscribe = null;
+      }
       logActivity("☁️ Connecting to cloud registry sync...", "info");
 
       let isFirstLoad = true;
 
-      dbCloud.collection("policies").onSnapshot((querySnapshot) => {
+      cloudUnsubscribe = dbCloud.collection("policies").onSnapshot((querySnapshot) => {
+        if (isBulkRestoring) {
+          return;
+        }
+
         if (isFirstLoad) {
           isFirstLoad = false;
 
@@ -2094,36 +2318,22 @@ function loadAllRecordsFromDB() {
             // Cloud is empty, but local has data!
             // Automatically push all local records to the cloud!
             logActivity(`☁️ Auto Migration: Pushing ${DATA.length} local records to empty cloud...`, "info");
-            DATA.forEach(item => {
-              uploadPolicyToFirebase(item).catch(err => console.error(err));
-            });
+            syncRecordsToCloudBatch(DATA).catch(err => console.error(err));
             return;
           }
         }
 
-        const transaction = dbInstance.transaction([STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
+        const syncTx = dbInstance.transaction([STORE_NAME], 'readwrite');
+        const syncStore = syncTx.objectStore(STORE_NAME);
         let hasChanges = false;
 
         querySnapshot.docChanges().forEach((change) => {
           const doc = change.doc;
-          const cloudItem = doc.data();
-          cloudItem.id = doc.id;
+          const cloudRaw = doc.data();
+          cloudRaw.id = doc.id;
+          const cloudItem = normalizeBackupRecord(cloudRaw);
+          if (!cloudItem) return;
           const docIdStr = String(cloudItem.id);
-
-          // Exclude legacy 2025 entries
-          const expYear = new Date(cloudItem.end_date).getFullYear();
-          if (expYear === 2025) {
-            const localIndex = DATA.findIndex(item => String(item.id) === docIdStr);
-            if (localIndex > -1) {
-              DATA.splice(localIndex, 1);
-            }
-            store.delete(cloudItem.id);
-            hasChanges = true;
-            // Clean up from Firestore
-            dbCloud.collection("policies").doc(doc.id).delete().catch(()=>{});
-            return;
-          }
 
           if (change.type === "added" || change.type === "modified") {
             if (uploadingDocIds.has(docIdStr)) {
@@ -2174,22 +2384,26 @@ function loadAllRecordsFromDB() {
               DATA.push(mergedItem);
             }
 
-            store.put(mergedItem);
+            syncStore.put(mergedItem);
             hasChanges = true;
           }
 
           if (change.type === "removed") {
+            if (uploadingDocIds.has(docIdStr)) {
+              return;
+            }
             const localIndex = DATA.findIndex(item => String(item.id) === docIdStr);
             if (localIndex > -1) {
               DATA.splice(localIndex, 1);
             }
-            store.delete(cloudItem.id);
+            syncStore.delete(cloudItem.id);
             hasChanges = true;
           }
         });
 
-        transaction.oncomplete = function() {
+        syncTx.oncomplete = function() {
           if (hasChanges) {
+            populateYearFilter();
             applyFiltersAndStats();
           }
         };
@@ -2206,44 +2420,10 @@ function loadAllRecordsFromDB() {
 function fetchRecords(store) {
   const req = store.getAll();
   req.onsuccess = function(e) {
-    DATA = e.target.result || [];
-
-    // Dynamic cleanup: clear any 2025 records
-    const originalLength = DATA.length;
-    const keptRecords = [];
-    const removedRecords = [];
-    DATA.forEach(item => {
-      const expYear = new Date(item.end_date).getFullYear();
-      if (expYear === 2025) {
-        removedRecords.push(item);
-      } else {
-        keptRecords.push(item);
-      }
-    });
-
-    if (removedRecords.length > 0) {
-      DATA = keptRecords;
-      saveAllToIndexedDB(false, false); // Save kept ones locally (no need to sync back to cloud since they are already there)
-
-      // Delete removed ones from cloud
-      const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
-      if (isCloudEnabled && firebaseInitialized) {
-        removedRecords.forEach(item => {
-          if (item.id) {
-            dbCloud.collection("policies").doc(String(item.id)).delete().catch(()=>{});
-            if (storageCloud) {
-              storageCloud.ref().child(`policies/${item.id}/policy_doc`).delete().catch(()=>{});
-              const docs = Array.isArray(item.kyc_docs) ? item.kyc_docs : [];
-              docs.forEach((doc, dIdx) => {
-                storageCloud.ref().child(`policies/${item.id}/kyc_doc_${dIdx}`).delete().catch(()=>{});
-              });
-            }
-          }
-        });
-      }
-      setTimeout(() => logActivity(`🗑️ dynamic cleanup: Cleared ${removedRecords.length} old 2025 records.`, "err"), 100);
-    }
-
+    const raw = e.target.result || [];
+    const seenIds = new Set();
+    DATA = raw.map(item => normalizeBackupRecord(item, seenIds)).filter(Boolean);
+    populateYearFilter();
     applyFiltersAndStats();
   };
 }
@@ -2264,32 +2444,92 @@ function saveDatabase() {
   }
 }
 
-// Utility to completely rewrite IndexedDB (used for batch updates / cleanup)
-function saveAllToIndexedDB(syncToCloud = false, isOverwrite = false) {
-  const transaction = dbInstance.transaction([STORE_NAME], 'readwrite');
-  const store = transaction.objectStore(STORE_NAME);
-  store.clear().onsuccess = function() {
-    DATA.forEach(item => {
-      if (!item.hasOwnProperty('id') || item.id === undefined || item.id === null || item.id === '') {
-        item.id = generateUniqueId();
+async function syncRecordsToCloudBatch(items, concurrency = 4) {
+  const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
+  if (!isCloudEnabled || !firebaseInitialized || !Array.isArray(items) || items.length === 0) {
+    return;
+  }
+  const queue = items.slice();
+  async function worker() {
+    while (queue.length > 0) {
+      const item = queue.shift();
+      if (!item) continue;
+      try {
+        await uploadPolicyToFirebase(item);
+      } catch (err) {
+        console.error("Auto-sync error during batch sync:", err);
       }
-      const req = store.add(item);
-      req.onsuccess = function(e) {
+    }
+  }
+  const workerCount = Math.min(concurrency, queue.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+}
 
-        if (syncToCloud) {
-          if (isOverwrite || item._isNew) {
-            delete item._isNew; // clean up temp flag
-            const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
-            if (isCloudEnabled && firebaseInitialized) {
-              uploadPolicyToFirebase(item).catch(err => {
-                console.error("Auto-sync error during saveAllToIndexedDB:", err);
-              });
-            }
-          }
+// Utility to completely rewrite IndexedDB (used for batch updates / restore)
+function saveAllToIndexedDB(syncToCloud = false, isOverwrite = false) {
+  return new Promise((resolve, reject) => {
+    const seenIds = new Set();
+    const toSync = [];
+
+    DATA = DATA.map(raw => {
+      const norm = normalizeBackupRecord(raw, seenIds);
+      if (raw && raw._isNew) norm._isNew = true;
+      return norm;
+    }).filter(Boolean);
+
+    if (syncToCloud) {
+      DATA.forEach(item => {
+        if (isOverwrite || item._isNew) {
+          delete item._isNew;
+          uploadingDocIds.add(String(item.id));
+          toSync.push(item);
         }
-      };
-    });
-  };
+      });
+    }
+
+    if (!dbInstance) {
+      saveDatabase();
+      if (syncToCloud && toSync.length > 0) {
+        syncRecordsToCloudBatch(toSync).catch(err => console.error(err));
+      }
+      resolve();
+      return;
+    }
+
+    const transaction = dbInstance.transaction([STORE_NAME], 'readwrite');
+    const store = transaction.objectStore(STORE_NAME);
+    const clearReq = store.clear();
+
+    clearReq.onsuccess = function() {
+      DATA.forEach(item => {
+        store.put(item);
+      });
+    };
+
+    transaction.oncomplete = function() {
+      saveDatabase();
+      if (syncToCloud && toSync.length > 0) {
+        syncRecordsToCloudBatch(toSync).catch(err => console.error(err));
+      }
+      resolve();
+    };
+
+    transaction.onerror = function(err) {
+      console.error("saveAllToIndexedDB transaction failed:", err);
+      if (syncToCloud && toSync.length > 0) {
+        toSync.forEach(item => uploadingDocIds.delete(String(item.id)));
+      }
+      reject(err);
+    };
+
+    transaction.onabort = function(err) {
+      console.error("saveAllToIndexedDB transaction aborted:", err);
+      if (syncToCloud && toSync.length > 0) {
+        toSync.forEach(item => uploadingDocIds.delete(String(item.id)));
+      }
+      reject(err);
+    };
+  });
 }
 
 // Compress image helper using HTML5 canvas
@@ -2353,69 +2593,77 @@ function compressImageBase64(file) {
 // Readable minimum: quality 0.28 at scale 0.80 is still fully legible for
 // standard A4 insurance documents on a phone screen.
 // ─────────────────────────────────────────────────────────────────────────────
+async function renderPdfBytesToPages(typedarray, showProgress = true) {
+  const pdf      = await pdfjsLib.getDocument({ data: typedarray }).promise;
+  const numPages = pdf.numPages;
+  const pages    = [];
+
+  let scale;
+  if      (numPages <= 2)  scale = 1.20;  // ~864 px wide (A4)
+  else if (numPages <= 4)  scale = 1.05;
+  else if (numPages <= 7)  scale = 0.90;
+  else if (numPages <= 10) scale = 0.82;
+  else                     scale = 0.75;  // 12+ pages — tightest
+
+  const PDF_TOTAL_BUDGET = 700000;              // 700 KB for all pages
+  const rawTarget        = Math.floor(PDF_TOTAL_BUDGET / numPages);
+  const perPageTarget    = Math.min(250000, Math.max(45000, rawTarget));
+
+  const MIN_QUALITY = 0.28;
+  const MAX_QUALITY = 0.75;
+
+  if (showProgress) showToast(`📄 Compressing ${numPages}-page PDF — please wait...`);
+
+  for (let pageNum = 1; pageNum <= numPages; pageNum++) {
+    if (showProgress) showToast(`📄 Processing page ${pageNum} of ${numPages}...`);
+
+    const page     = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale });
+    const canvas   = document.createElement('canvas');
+    canvas.width   = viewport.width;
+    canvas.height  = viewport.height;
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+
+    let lo = MIN_QUALITY;
+    let hi = MAX_QUALITY;
+    let bestDataUrl = canvas.toDataURL('image/jpeg', lo);
+
+    for (let iter = 0; iter < 8; iter++) {
+      const mid       = (lo + hi) / 2;
+      const candidate = canvas.toDataURL('image/jpeg', mid);
+      if (candidate.length <= perPageTarget) {
+        bestDataUrl = candidate;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+
+    pages.push({ data: bestDataUrl, width: viewport.width, height: viewport.height });
+  }
+
+  return pages;
+}
+
+async function compressPdfDataUrlToPages(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const parts = dataUrl.split(';base64,');
+  const base64Data = parts[1] || parts[0];
+  const binary = atob(base64Data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return renderPdfBytesToPages(bytes, false);
+}
+
 function compressPdfToPages(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.readAsArrayBuffer(file);
     reader.onload = async (e) => {
       try {
-        const typedarray = new Uint8Array(e.target.result);
-        const pdf      = await pdfjsLib.getDocument({ data: typedarray }).promise;
-        const numPages = pdf.numPages;
-        const pages    = [];
-
-        // ── Dynamic scale ────────────────────────────────────────────────────
-        // Fewer pages → larger render → sharper text.
-        // More pages → smaller render → fits budget but still readable.
-        let scale;
-        if      (numPages <= 2)  scale = 1.20;  // ~864 px wide (A4)
-        else if (numPages <= 4)  scale = 1.05;
-        else if (numPages <= 7)  scale = 0.90;
-        else if (numPages <= 10) scale = 0.82;
-        else                     scale = 0.75;  // 12+ pages — tightest
-
-        // ── Per-page byte budget ──────────────────────────────────────────────
-        const PDF_TOTAL_BUDGET = 700000;              // 700 KB for all pages
-        const rawTarget        = Math.floor(PDF_TOTAL_BUDGET / numPages);
-        const perPageTarget    = Math.min(250000, Math.max(45000, rawTarget));
-
-        // Minimum quality we'll ever use (below this text becomes unreadable)
-        const MIN_QUALITY = 0.28;
-        const MAX_QUALITY = 0.75;
-
-        showToast(`📄 Compressing ${numPages}-page PDF — please wait...`);
-
-        for (let pageNum = 1; pageNum <= numPages; pageNum++) {
-          showToast(`📄 Processing page ${pageNum} of ${numPages}...`);
-
-          const page     = await pdf.getPage(pageNum);
-          const viewport = page.getViewport({ scale });
-          const canvas   = document.createElement('canvas');
-          canvas.width   = viewport.width;
-          canvas.height  = viewport.height;
-          await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-
-          // ── Binary search for best quality ──────────────────────────────────
-          // Find the HIGHEST quality Q where toDataURL(Q).length ≤ perPageTarget.
-          // This maximises readability while guaranteeing size fits.
-          let lo = MIN_QUALITY;
-          let hi = MAX_QUALITY;
-          let bestDataUrl = canvas.toDataURL('image/jpeg', lo); // safe fallback
-
-          for (let iter = 0; iter < 8; iter++) {
-            const mid       = (lo + hi) / 2;
-            const candidate = canvas.toDataURL('image/jpeg', mid);
-            if (candidate.length <= perPageTarget) {
-              bestDataUrl = candidate;  // fits — try higher quality
-              lo = mid;
-            } else {
-              hi = mid;                 // too big — try lower quality
-            }
-          }
-
-          pages.push({ data: bestDataUrl, width: viewport.width, height: viewport.height });
-        }
-
+        const pages = await renderPdfBytesToPages(new Uint8Array(e.target.result), true);
         resolve(pages);
       } catch (err) {
         reject(err);
@@ -2572,7 +2820,7 @@ function previewUploadFile(input, previewId) {
     if (file.size > 1024 * 1024) sizeStr = (file.size / (1024 * 1024)).toFixed(2) + ' MB';
     else sizeStr = (file.size / 1024).toFixed(1) + ' KB';
 
-    label.innerHTML = `<i class="fa-solid fa-file-circle-check" style="color:var(--accent);"></i> ${file.name} (${sizeStr})`;
+    label.innerHTML = `<i class="fa-solid fa-file-circle-check" style="color:var(--accent);"></i> ${escapeHtml(file.name)} (${sizeStr})`;
   } else {
     label.textContent = "No file attached";
   }
@@ -2590,7 +2838,7 @@ function previewUploadFilesMultiple(input, previewId) {
       let sizeStr = '';
       if (file.size > 1024 * 1024) sizeStr = (file.size / (1024 * 1024)).toFixed(2) + ' MB';
       else sizeStr = (file.size / 1024).toFixed(1) + ' KB';
-      fileList.push(`<span style="display:inline-block; margin-top:4px; margin-right:4px; font-size:11px; background:rgba(255,255,255,0.05); padding:2px 6px; border-radius:4px; border:1px solid var(--border); color:var(--text-muted);"><i class="fa-solid fa-paperclip" style="color:var(--purple);font-size:10px;"></i> ${file.name} (${sizeStr})</span>`);
+      fileList.push(`<span style="display:inline-block; margin-top:4px; margin-right:4px; font-size:11px; background:rgba(255,255,255,0.05); padding:2px 6px; border-radius:4px; border:1px solid var(--border); color:var(--text-muted);"><i class="fa-solid fa-paperclip" style="color:var(--purple);font-size:10px;"></i> ${escapeHtml(file.name)} (${sizeStr})</span>`);
     }
     label.innerHTML = text + fileList.join(' ');
   } else {
@@ -2643,8 +2891,18 @@ function getCloudPdfViewerUrl(url) {
 
 function buildCloudPreviewHtml(doc) {
   const name = escapeHtml(getDocName(doc));
-  const url = doc && doc.url ? String(doc.url) : '';
-  const safeUrl = escapeHtml(url);
+  const rawUrl = doc && doc.url ? sanitizeSafeUrl(doc.url) : '';
+  const safeUrl = escapeHtml(rawUrl);
+
+  if (!rawUrl) {
+    return `
+      <div style="color: var(--text); padding: 40px;">
+        <i class="fa-solid fa-shield-halved fa-3x" style="color: var(--orange); margin-bottom: 15px;"></i>
+        <h3>Invalid Document URL</h3>
+        <p style="font-size: 13px; color: var(--text-muted);">Blocked unsafe or malformed document URL for ${name}.</p>
+      </div>
+    `;
+  }
 
   if (isImageDocument(doc)) {
     return `
@@ -2656,13 +2914,13 @@ function buildCloudPreviewHtml(doc) {
   }
 
   if (isPdfDocument(doc)) {
-    const viewerUrl = escapeHtml(getCloudPdfViewerUrl(url));
+    const viewerUrl = escapeHtml(getCloudPdfViewerUrl(rawUrl));
     return `
       <div style="width: 100%; max-width: 760px; margin: 0 auto; background: #1e2530; padding: 10px; border-radius: 8px; border: 1px solid var(--border); box-shadow: 0 4px 6px rgba(0,0,0,0.3);">
         <div style="color: var(--text-muted); font-size: 11px; margin-bottom: 8px; text-align: left; font-weight: 600;">${name}</div>
         <iframe src="${viewerUrl}" style="width: 100%; height: 68vh; min-height: 480px; border: none; border-radius: 4px; background: white;"></iframe>
         <div style="display:flex; justify-content:center; gap:8px; margin-top:10px; flex-wrap:wrap;">
-          <a href="${safeUrl}" target="_blank" class="btn btn-secondary" style="display:inline-flex; align-items:center; gap:6px; font-size:11px; padding:5px 10px;">
+          <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="display:inline-flex; align-items:center; gap:6px; font-size:11px; padding:5px 10px;">
             <i class="fa-solid fa-arrow-up-right-from-square"></i> Open Original
           </a>
         </div>
@@ -2675,7 +2933,7 @@ function buildCloudPreviewHtml(doc) {
       <i class="fa-solid fa-cloud-arrow-up fa-3x" style="color: var(--accent); margin-bottom: 15px;"></i>
       <h3>Cloud Document</h3>
       <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 20px;">Preview is not available for this file type.</p>
-      <a href="${safeUrl}" target="_blank" class="btn btn-primary" style="display: inline-flex; align-items: center; gap: 8px;">
+      <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="display: inline-flex; align-items: center; gap: 8px;">
         <i class="fa-solid fa-arrow-up-right-from-square"></i> Open in New Tab
       </a>
     </div>
@@ -2715,11 +2973,17 @@ function downloadAllPagesAsPdf() {
   if (!currentViewerDoc) return;
 
   if (currentViewerDoc.url && !currentViewerDoc.isMultiPageCloud) {
+    const safeCloudUrl = sanitizeSafeUrl(currentViewerDoc.url);
+    if (!safeCloudUrl) {
+      showToast("❌ Invalid document URL blocked.", true);
+      return;
+    }
     showToast("📥 Downloading cloud file...");
     const a = document.createElement('a');
-    a.href = currentViewerDoc.url;
-    a.download = currentViewerDoc.name;
+    a.href = safeCloudUrl;
+    a.download = currentViewerDoc.name || 'document';
     a.target = '_blank';
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2873,12 +3137,15 @@ async function loadAndShowDocumentInViewer(doc, clientName) {
     // Enable PDF download button
     document.getElementById('btnDownloadPdf').style.display = 'inline-flex';
 
-    pagesContainer.innerHTML = pagesToRender.map((page, pIdx) => `
-      <div style="background: #1e2530; padding: 10px; border-radius: 8px; border: 1px solid var(--border); width: 100%; max-width: 600px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); margin-bottom:15px;">
-        <div style="color: var(--text-muted); font-size: 11px; margin-bottom: 6px; text-align: left; font-weight: 600;">Page ${pIdx + 1} of ${pagesToRender.length}</div>
-        <img src="${page.data}" style="max-width: 100%; height: auto; border-radius: 4px;" alt="Page ${pIdx + 1}">
-      </div>
-    `).join('');
+    pagesContainer.innerHTML = pagesToRender.map((page, pIdx) => {
+      const safePageSrc = sanitizeDataImageUrl(page && page.data);
+      return `
+        <div style="background: #1e2530; padding: 10px; border-radius: 8px; border: 1px solid var(--border); width: 100%; max-width: 600px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); margin-bottom:15px;">
+          <div style="color: var(--text-muted); font-size: 11px; margin-bottom: 6px; text-align: left; font-weight: 600;">Page ${pIdx + 1} of ${pagesToRender.length}</div>
+          ${safePageSrc ? `<img src="${safePageSrc}" style="max-width: 100%; height: auto; border-radius: 4px;" alt="Page ${pIdx + 1}">` : `<div style="color: var(--orange); font-size: 12px; padding: 16px;">Invalid or unsupported page image data.</div>`}
+        </div>
+      `;
+    }).join('');
 
   } catch (err) {
     console.error("Viewer rendering failed:", err);
@@ -2886,7 +3153,7 @@ async function loadAndShowDocumentInViewer(doc, clientName) {
       <div style="color: var(--text); padding: 40px;">
         <i class="fa-solid fa-triangle-exclamation fa-3x" style="color: var(--orange); margin-bottom: 15px;"></i>
         <h3>Failed to Load Document</h3>
-        <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 20px;">${err.message || "The file could not be parsed."}</p>
+        <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 20px;">${escapeHtml(err.message || "The file could not be parsed.")}</p>
         <button class="btn btn-secondary" onclick="triggerFileDownload(currentViewerDoc, currentViewerClientName)">
           <i class="fa-solid fa-download"></i> Try Direct Download
         </button>
@@ -3012,13 +3279,14 @@ async function showCombinedKycViewer(docs, clientName) {
         `;
       }
 
+      const safeKycSrc = sanitizeDataImageUrl(page && page.data);
       return `
         <div style="background: #1e2530; padding: 10px; border-radius: 8px; border: 1px solid var(--border); width: 100%; max-width: 600px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); margin-bottom:15px;">
           <div style="color: var(--text-muted); font-size: 11px; margin-bottom: 6px; text-align: left; font-weight: 600; display: flex; justify-content: space-between;">
             <span>Page ${pIdx + 1} of ${combinedPages.length}</span>
             <span style="color: var(--purple);"><i class="fa-solid fa-paperclip"></i> ${escapeHtml(page.docName)}</span>
           </div>
-          <img src="${page.data}" style="max-width: 100%; height: auto; border-radius: 4px;" alt="Page ${pIdx + 1}">
+          ${safeKycSrc ? `<img src="${safeKycSrc}" style="max-width: 100%; height: auto; border-radius: 4px;" alt="Page ${pIdx + 1}">` : `<div style="color: var(--orange); font-size: 12px; padding: 16px;">Invalid or unsupported page image data.</div>`}
         </div>
       `;
     }).join('');
@@ -3029,7 +3297,7 @@ async function showCombinedKycViewer(docs, clientName) {
       <div style="color: var(--text); padding: 40px;">
         <i class="fa-solid fa-triangle-exclamation fa-3x" style="color: var(--orange); margin-bottom: 15px;"></i>
         <h3>Failed to Load KYC Documents</h3>
-        <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 20px;">${err.message || "One of the files could not be parsed."}</p>
+        <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 20px;">${escapeHtml(err.message || "One of the files could not be parsed.")}</p>
         <button class="btn btn-secondary" onclick="closeModal('documentViewerModal')">Close</button>
       </div>
     `;
@@ -3037,8 +3305,14 @@ async function showCombinedKycViewer(docs, clientName) {
 }
 
 function triggerFileDownload(doc, clientName) {
+  if (!doc) return;
   if (doc.url) {
-    window.open(doc.url, '_blank');
+    const safeUrl = sanitizeSafeUrl(doc.url);
+    if (!safeUrl) {
+      showToast("❌ Invalid document URL blocked.", true);
+      return;
+    }
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
     logActivity(`📥 Opened cloud document: ${doc.name} for client ${clientName}`, "info");
     showToast(`Opening: ${doc.name}`);
     return;
@@ -3066,7 +3340,7 @@ function triggerFileDownload(doc, clientName) {
 
     const a = document.createElement('a');
     a.href = url;
-    a.download = doc.name;
+    a.download = doc.name || 'document';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -3075,8 +3349,7 @@ function triggerFileDownload(doc, clientName) {
     logActivity(`📥 Downloaded document: ${doc.name} for client ${clientName}`, "info");
     showToast(`Downloading: ${doc.name}`);
   } catch(e) {
-    window.open(doc.data, '_blank');
-    logActivity(`📥 Opened document in new window for client ${clientName}`, "info");
+    showToast("❌ Could not decode document data for download.", true);
   }
 }
 
@@ -3088,7 +3361,14 @@ function logActivity(text, type = "default") {
 
   const row = document.createElement('div');
   row.className = `ledger-row ${type}`;
-  row.innerHTML = `<span class="time">[${timeStr}]</span> <span>${text}</span>`;
+  const timeSpan = document.createElement('span');
+  timeSpan.className = 'time';
+  timeSpan.textContent = `[${timeStr}]`;
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = String(text ?? '');
+  row.appendChild(timeSpan);
+  row.appendChild(document.createTextNode(' '));
+  row.appendChild(msgSpan);
 
   ledger.insertBefore(row, ledger.firstChild);
 
@@ -3100,6 +3380,7 @@ function logActivity(text, type = "default") {
 
 // Expiry Indicator Helper
 function getDaysBucket(daysLeft) {
+  if (daysLeft === null || daysLeft === undefined || isNaN(daysLeft)) return 'future';
   if (daysLeft < 0) return 'expired';
   if (daysLeft === 0) return 'today';
   if (daysLeft <= 1) return 'days1';
@@ -3109,6 +3390,7 @@ function getDaysBucket(daysLeft) {
 }
 
 function formatDaysLabel(daysLeft) {
+  if (daysLeft === null || daysLeft === undefined || isNaN(daysLeft)) return 'No Date';
   if (daysLeft < 0) return `${Math.abs(daysLeft)}d Expired`;
   if (daysLeft === 0) return 'TODAY';
   if (daysLeft === 1) return 'TOMORROW';
@@ -3117,8 +3399,8 @@ function formatDaysLabel(daysLeft) {
 
 function formatDate(dateStr) {
   if (!dateStr) return 'N/A';
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return dateStr;
+  const d = parseLocalDate(dateStr);
+  if (!d) return String(dateStr);
 
   const day = String(d.getDate()).padStart(2, '0');
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -3129,12 +3411,9 @@ function formatDate(dateStr) {
 }
 
 function isSameDayAndMonth(dateStr, targetDate) {
-  if (!dateStr) return false;
-  const parts = dateStr.split('-');
-  if (parts.length !== 3) return false;
-  const month = Number(parts[1]) - 1;
-  const day = Number(parts[2]);
-  return month === targetDate.getMonth() && day === targetDate.getDate();
+  const d = parseLocalDate(dateStr);
+  if (!d || !targetDate) return false;
+  return d.getMonth() === targetDate.getMonth() && d.getDate() === targetDate.getDate();
 }
 
 function getFpValue(id) {
@@ -3330,7 +3609,7 @@ function openEditModal(idx) {
   // Load existing files previews
   const policyPrev = document.getElementById('editPolicyPreview');
   if (item.policy_doc) {
-    policyPrev.innerHTML = `<i class="fa-solid fa-file-pdf" style="color:var(--accent);"></i> Already Attached: <strong>${item.policy_doc.name}</strong>`;
+    policyPrev.innerHTML = `<i class="fa-solid fa-file-pdf" style="color:var(--accent);"></i> Already Attached: <strong>${escapeHtml(getDocName(item.policy_doc))}</strong>`;
   } else {
     policyPrev.textContent = "No file attached";
   }
@@ -3338,7 +3617,7 @@ function openEditModal(idx) {
   const kycPrev = document.getElementById('editKycPreview');
   const kycDocs = Array.isArray(item.kyc_docs) ? item.kyc_docs : (item.kyc_doc ? [item.kyc_doc] : []);
   if (kycDocs.length > 0) {
-    let pills = kycDocs.map(doc => `<span style="display:inline-block; margin-top:4px; margin-right:4px; font-size:11px; background:rgba(255,255,255,0.05); padding:2px 6px; border-radius:4px; border:1px solid var(--border); color:var(--text-muted);"><i class="fa-solid fa-paperclip" style="color:var(--purple);font-size:10px;"></i> ${doc.name}</span>`).join(' ');
+    let pills = kycDocs.map(doc => `<span style="display:inline-block; margin-top:4px; margin-right:4px; font-size:11px; background:rgba(255,255,255,0.05); padding:2px 6px; border-radius:4px; border:1px solid var(--border); color:var(--text-muted);"><i class="fa-solid fa-paperclip" style="color:var(--purple);font-size:10px;"></i> ${escapeHtml(getDocName(doc))}</span>`).join(' ');
     kycPrev.innerHTML = `<i class="fa-solid fa-id-card" style="color:var(--purple);"></i> Already Attached (${kycDocs.length} file(s)):<br/>${pills}<br/><span style="font-size:10.5px;color:var(--amber);margin-top:4px;display:inline-block;"><i class="fa-solid fa-triangle-exclamation"></i> Selecting new files will replace all existing KYC attachments!</span>`;
   } else {
     kycPrev.textContent = "No files attached";
@@ -3552,8 +3831,8 @@ function renderAnalyticsCharts() {
 
   // Filter active items for the target year
   const activeItems = DATA.filter(item => {
-    const expDate = new Date(item.end_date);
-    return targetYear === 'all' || (expDate.getFullYear() === Number(targetYear));
+    const expDate = parseLocalDate(item.end_date);
+    return targetYear === 'all' || (expDate && expDate.getFullYear() === Number(targetYear));
   });
 
   // --- 1. INSURANCE PROVIDER SHARE ---
@@ -3626,8 +3905,8 @@ function renderAnalyticsCharts() {
   // --- 2. POLICY EXPIRY URGENCY ---
   let expired = 0, today = 0, urgent = 0, incoming = 0, safe = 0;
   activeItems.forEach(item => {
-    const exp = new Date(item.end_date);
-    exp.setHours(0,0,0,0);
+    const exp = parseLocalDate(item.end_date);
+    if (!exp) return;
     const diff = Math.ceil((exp - SIMULATED_TODAY) / 86400000);
 
     if (diff < 0) expired++;
@@ -3691,7 +3970,8 @@ function renderAnalyticsCharts() {
   const monthlyPremiums = Array(12).fill(0);
   const monthlyCounts = Array(12).fill(0);
   activeItems.forEach(item => {
-    const expDate = new Date(item.end_date);
+    const expDate = parseLocalDate(item.end_date);
+    if (!expDate) return;
     const m = expDate.getMonth();
     if (m >= 0 && m < 12) {
       monthlyPremiums[m] += Number(item.amount) || 0;
@@ -3810,8 +4090,9 @@ function renderAnalyticsCharts() {
 function updateSimulatedDate() {
   const selectedDate = document.getElementById('dateSimulator').value;
   if (!selectedDate) return;
-  SIMULATED_TODAY = new Date(selectedDate);
-  SIMULATED_TODAY.setHours(0,0,0,0);
+  const parsed = parseLocalDate(selectedDate);
+  if (!parsed) return;
+  SIMULATED_TODAY = parsed;
   storage.setItem('simulated_date', selectedDate);
 
   // Update Header Date label
@@ -3823,15 +4104,12 @@ function updateSimulatedDate() {
 
 function resetSimulatedDate() {
   const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const todayStr = `${year}-${month}-${day}`;
+  const todayStr = getLocalTodayStr(d);
 
   document.getElementById('dateSimulator').value = todayStr;
   storage.removeItem('simulated_date');
 
-  SIMULATED_TODAY = new Date(d);
+  SIMULATED_TODAY = new Date(d.getFullYear(), d.getMonth(), d.getDate());
   SIMULATED_TODAY.setHours(0,0,0,0);
   document.getElementById('todayDateLabel').textContent = SIMULATED_TODAY.toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'long', year: 'numeric' });
 
@@ -3852,14 +4130,13 @@ function applyFiltersAndStats() {
   const selectedMonth = document.getElementById('monthFilter').value;
   const targetYear = document.getElementById('targetYearFilter').value;
 
-  // Track sent set
-  const sentSet = new Set(JSON.parse(storage.getItem('waSent') || '[]'));
+  // Track sent set safely
+  const sentSet = getWaSentSet();
 
   // Enrich items with computed statistics
   const enriched = DATA.map((item, idx) => {
-    const exp = new Date(item.end_date);
-    exp.setHours(0,0,0,0);
-    const diff = Math.ceil((exp - SIMULATED_TODAY) / 86400000);
+    const exp = parseLocalDate(item.end_date);
+    const diff = exp ? Math.ceil((exp - SIMULATED_TODAY) / 86400000) : null;
     return { ...item, originalIdx: idx, daysLeft: diff, expDate: exp };
   });
 
@@ -3882,21 +4159,23 @@ function applyFiltersAndStats() {
       renewalsTodayCount++;
     }
 
-    // Only calculate stats for policies matches target year
-    const yearMatch = targetYear === 'all' || (item.expDate.getFullYear() === Number(targetYear));
+    // Only calculate stats for policies matching target year
+    const yearMatch = targetYear === 'all' || (item.expDate && item.expDate.getFullYear() === Number(targetYear));
     if (!yearMatch) return;
 
-    if (item.daysLeft >= 0) {
+    if (item.daysLeft === null || item.daysLeft >= 0) {
       totalPremium += Number(item.amount) || 0;
       activePremiumCount++;
     }
 
-    if (item.daysLeft < 0) {
-      expiredCount++;
-    } else if (item.daysLeft <= 3) {
-      urgentCount++;
-    } else if (item.daysLeft <= 7) {
-      incomingCount++;
+    if (item.daysLeft !== null) {
+      if (item.daysLeft < 0) {
+        expiredCount++;
+      } else if (item.daysLeft <= 3) {
+        urgentCount++;
+      } else if (item.daysLeft <= 7) {
+        incomingCount++;
+      }
     }
   });
 
@@ -3941,19 +4220,19 @@ function applyFiltersAndStats() {
     // Search query check
     let queryMatch = true;
     if (query) {
-      const name = (item.name || '').toLowerCase();
-      const vehicle = (item.vehicle || '').toLowerCase();
-      const plate = (item.plate || '').toLowerCase();
-      const insurance = (item.insurance || '').toLowerCase();
-      const policyNo = (item.policy_no || '').toLowerCase();
-      const notes = (item.notes || '').toLowerCase();
+      const name = String(item.name || '').toLowerCase();
+      const vehicle = String(item.vehicle || '').toLowerCase();
+      const plate = String(item.plate || '').toLowerCase();
+      const insurance = String(item.insurance || '').toLowerCase();
+      const policyNo = String(item.policy_no || '').toLowerCase();
+      const notes = String(item.notes || '').toLowerCase();
       const amount = String(item.amount || '');
-      const phone = (item.phone || '').replace(/[^0-9]/g, '');
-      const rawPhone = (item.phone || '').toLowerCase();
+      const phone = String(item.phone || '').replace(/[^0-9]/g, '');
+      const rawPhone = String(item.phone || '').toLowerCase();
 
-      const startDate = (item.start_date || '');
-      const endDate = (item.end_date || '');
-      const dob = (item.dob || '');
+      const startDate = String(item.start_date || '');
+      const endDate = String(item.end_date || '');
+      const dob = String(item.dob || '');
       const formattedStart = item.start_date ? formatDate(item.start_date).toLowerCase() : '';
       const formattedEnd = item.end_date ? formatDate(item.end_date).toLowerCase() : '';
       const formattedDob = item.dob ? formatDate(item.dob).toLowerCase() : '';
@@ -3982,23 +4261,23 @@ function applyFiltersAndStats() {
     }
 
     // Year filter check
-    const yearMatch = targetYear === 'all' || (item.expDate.getFullYear() === Number(targetYear));
+    const yearMatch = targetYear === 'all' || (item.expDate && item.expDate.getFullYear() === Number(targetYear));
     if (!yearMatch) return false;
 
     // Month filter check (based on end date)
-    const monthMatch = selectedMonth === 'all' || (item.expDate.getMonth() === Number(selectedMonth));
+    const monthMatch = selectedMonth === 'all' || (item.expDate && item.expDate.getMonth() === Number(selectedMonth));
     if (!monthMatch) return false;
 
     const bucket = getDaysBucket(item.daysLeft);
-    const isSent = sentSet.has(item.id);
+    const isSent = sentSet.has(String(item.id));
 
     if (activeStatusFilter === 'all') return true;
     if (activeStatusFilter === 'expired') return bucket === 'expired';
     if (activeStatusFilter === 'today') return bucket === 'today';
     if (activeStatusFilter === '3') return bucket === 'today' || bucket === 'days1' || bucket === 'days3';
     if (activeStatusFilter === '7') return ['today','days1','days3','days7'].includes(bucket);
-    if (activeStatusFilter === 'unsent') return item.daysLeft <= 7 && !isSent;
-
+    if (activeStatusFilter === 'unsent') return item.daysLeft !== null && item.daysLeft <= 7 && !isSent;
+    return true;
   });
 
   // Sort the filtered data based on user selection
@@ -4006,10 +4285,14 @@ function applyFiltersAndStats() {
 
   filteredData.sort((a, b) => {
     if (sortBy === 'expiry-asc') {
-      return a.daysLeft - b.daysLeft;
+      const da = a.daysLeft !== null ? a.daysLeft : Number.MAX_SAFE_INTEGER;
+      const db = b.daysLeft !== null ? b.daysLeft : Number.MAX_SAFE_INTEGER;
+      return da - db;
     }
     if (sortBy === 'expiry-desc') {
-      return b.daysLeft - a.daysLeft;
+      const da = a.daysLeft !== null ? a.daysLeft : Number.MIN_SAFE_INTEGER;
+      const db = b.daysLeft !== null ? b.daysLeft : Number.MIN_SAFE_INTEGER;
+      return db - da;
     }
     if (sortBy === 'name-asc') {
       return (a.name || '').localeCompare(b.name || '', 'en', { sensitivity: 'base' });
@@ -4087,38 +4370,49 @@ function renderTable(sentSet) {
   if (btnNext) btnNext.disabled = currentPage === totalPages;
 
   pageData.forEach((item, index) => {
+    const itemIdStr = String(item.id ?? '');
+    const safeIdAttr = escapeHtml(itemIdStr);
+    const safeName = escapeHtml(item.name || 'Unnamed');
+    const safeVehicle = escapeHtml(item.vehicle || 'N/A');
+    const safePlate = escapeHtml(item.plate || 'N/A');
+    const safeInsurance = escapeHtml(item.insurance || 'N/A');
+    const safePolicyNo = escapeHtml(item.policy_no || 'Pending...');
+    const safePhone = escapeHtml(item.phone || 'NO PHONE');
+    const safeNotes = escapeHtml(item.notes || '—');
+
     const bucket = getDaysBucket(item.daysLeft);
     const label = formatDaysLabel(item.daysLeft);
-    const isSent = sentSet.has(item.id);
+    const isSent = sentSet.has(itemIdStr);
 
     const isBirthdayToday = isSameDayAndMonth(item.dob, SIMULATED_TODAY);
 
     let btnBday = '';
     if (isBirthdayToday) {
-      const isBdaySent = sentSet.has(item.id + '_bday');
-      const bdayUrl = buildWhatsAppBirthdayLink(item);
+      const isBdaySent = sentSet.has(itemIdStr + '_bday');
+      const bdayUrl = escapeHtml(buildWhatsAppBirthdayLink(item));
       btnBday = isBdaySent
-        ? `<a href="${bdayUrl}" target="_blank" class="btn-wa-action birthday sent" onclick="markAsSent('${item.id}_bday')" title="Resend Birthday Wishes"><i class="fa-solid fa-cake-candles"></i> Wished</a>`
-        : `<a href="${bdayUrl}" target="_blank" class="btn-wa-action birthday" onclick="markAsSent('${item.id}_bday')" title="Send Birthday Wishes"><i class="fa-solid fa-cake-candles"></i> Wish Birthday</a>`;
+        ? `<a href="${bdayUrl}" target="_blank" rel="noopener noreferrer" class="btn-wa-action birthday sent" data-id="${safeIdAttr}_bday" onclick="markAsSent(this.dataset.id)" title="Resend Birthday Wishes"><i class="fa-solid fa-cake-candles"></i> Wished</a>`
+        : `<a href="${bdayUrl}" target="_blank" rel="noopener noreferrer" class="btn-wa-action birthday" data-id="${safeIdAttr}_bday" onclick="markAsSent(this.dataset.id)" title="Send Birthday Wishes"><i class="fa-solid fa-cake-candles"></i> Wish Birthday</a>`;
     }
 
     // Detect data warnings
     let integrityHelp = '';
-    if (!item.phone || item.phone.length < 8) {
+    const phoneDigits = String(item.phone || '').replace(/[^0-9]/g, '');
+    if (!phoneDigits || phoneDigits.length < 8) {
       integrityHelp += `<span class="integrity-alert"><i class="fa-solid fa-triangle-exclamation"></i> No Phone</span>`;
     }
     if (!item.policy_no) {
       integrityHelp += `<span class="integrity-alert" style="color:var(--text-muted);"><i class="fa-solid fa-circle-question"></i> No Policy No</span>`;
     }
 
-    const waUrl = buildWhatsAppLink(item);
+    const waUrl = escapeHtml(buildWhatsAppLink(item));
 
     const btnWa = isSent
-      ? `<a href="${waUrl}" target="_blank" class="btn-wa-action sent" onclick="markAsSent('${item.id}')"><i class="fa-solid fa-circle-check"></i> Resend</a>`
-      : `<a href="${waUrl}" target="_blank" class="btn-wa-action" onclick="markAsSent('${item.id}')"><i class="fa-brands fa-whatsapp"></i> Send</a>`;
+      ? `<a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="btn-wa-action sent" data-id="${safeIdAttr}" onclick="markAsSent(this.dataset.id)"><i class="fa-solid fa-circle-check"></i> Resend</a>`
+      : `<a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="btn-wa-action" data-id="${safeIdAttr}" onclick="markAsSent(this.dataset.id)"><i class="fa-brands fa-whatsapp"></i> Send</a>`;
 
     // Style provider tag class
-    const insClass = item.insurance.toLowerCase().replace(/\s+/g, '');
+    const insClass = String(item.insurance || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
 
     // Document Button Builders
     let policyBtn = '';
@@ -4127,7 +4421,7 @@ function renderTable(sentSet) {
       if (isLocalMissing) {
         policyBtn = `<button class="btn-doc local-missing" onclick="downloadDoc(${item.originalIdx}, 'policy')" title="Policy PDF stored locally on uploading device only (not synced to cloud)"><i class="fa-solid fa-shield-halved"></i></button>`;
       } else {
-        policyBtn = `<button class="btn-doc active-pdf" onclick="downloadDoc(${item.originalIdx}, 'policy')" title="Download Policy PDF: ${item.policy_doc.name}"><i class="fa-solid fa-file-pdf"></i></button>`;
+        policyBtn = `<button class="btn-doc active-pdf" onclick="downloadDoc(${item.originalIdx}, 'policy')" title="Download Policy PDF: ${escapeHtml(getDocName(item.policy_doc))}"><i class="fa-solid fa-file-pdf"></i></button>`;
       }
     } else {
       policyBtn = `<button class="btn-doc empty-doc" onclick="openEditModal(${item.originalIdx})" title="No Policy PDF uploaded (Click to edit)"><i class="fa-regular fa-file"></i></button>`;
@@ -4136,10 +4430,10 @@ function renderTable(sentSet) {
     let kycBtn = '';
     const hasKyc = (item.kyc_docs && item.kyc_docs.length > 0) || item.kyc_doc;
     if (hasKyc) {
-      const kycCount = item.kyc_docs ? item.kyc_docs.length : 1;
-      const kycTitle = item.kyc_docs ? item.kyc_docs.map(d => d.name).join(', ') : item.kyc_doc.name;
-
       const kycList = item.kyc_docs ? item.kyc_docs : (item.kyc_doc ? [item.kyc_doc] : []);
+      const kycCount = kycList.length;
+      const kycTitle = escapeHtml(kycList.map(d => getDocName(d)).join(', '));
+
       const allLocalMissing = kycList.every(d => d.localOnly && !d.data);
       const someLocalMissing = kycList.some(d => d.localOnly && !d.data);
 
@@ -4155,42 +4449,42 @@ function renderTable(sentSet) {
     }
 
     const tr = document.createElement('tr');
-    tr.id = `row-${item.id}`;
+    tr.id = `row-${itemIdStr}`;
     tr.innerHTML = `
-      <td style="padding-left:16px;"><input type="checkbox" class="custom-cb row-cb" data-id="${item.id}" onchange="updateSelectedCount()"></td>
+      <td style="padding-left:16px;"><input type="checkbox" class="custom-cb row-cb" data-id="${safeIdAttr}" onchange="updateSelectedCount()"></td>
       <td style="font-family:'DM Mono',monospace;color:var(--text-muted);font-size:12px;">${startIdx + index + 1}</td>
       <td>
         <div class="stack-cell">
-          <span class="stack-primary">${item.name} ${isBirthdayToday ? '<span style="color:#d946ef; font-size:14px;" title="Birthday Today! 🎂">🎂</span>' : ''}</span>
-          <span class="stack-secondary">${item.phone || 'NO PHONE'}</span>
-          ${item.dob ? `<span class="stack-secondary" style="font-size:11px;color:var(--text-muted);"><i class="fa-solid fa-cake-candles" style="color:var(--purple);font-size:10px;margin-right:2px;"></i> DOB: ${formatDate(item.dob)}</span>` : ''}
+          <span class="stack-primary">${safeName} ${isBirthdayToday ? '<span style="color:#d946ef; font-size:14px;" title="Birthday Today! 🎂">🎂</span>' : ''}</span>
+          <span class="stack-secondary">${safePhone}</span>
+          ${item.dob ? `<span class="stack-secondary" style="font-size:11px;color:var(--text-muted);"><i class="fa-solid fa-cake-candles" style="color:var(--purple);font-size:10px;margin-right:2px;"></i> DOB: ${escapeHtml(formatDate(item.dob))}</span>` : ''}
           ${integrityHelp}
         </div>
       </td>
       <td>
         <div class="stack-cell">
-          <span style="font-weight:600;color:var(--blue);">${item.vehicle}</span>
+          <span style="font-weight:600;color:var(--blue);">${safeVehicle}</span>
           <div class="plate-container" style="margin-top:2px;">
             <div class="plate-ind"><div class="chakra"></div>IND</div>
-            <div class="plate-num">${item.plate}</div>
+            <div class="plate-num">${safePlate}</div>
           </div>
         </div>
       </td>
       <td>
         <div class="stack-cell">
-          <div><span class="ins-badge ${insClass}">${item.insurance}</span></div>
-          <span class="stack-secondary">${item.policy_no || 'Pending...'}</span>
+          <div><span class="ins-badge ${insClass}">${safeInsurance}</span></div>
+          <span class="stack-secondary">${safePolicyNo}</span>
         </div>
       </td>
       <td>
         <div class="stack-cell" style="font-family:'DM Mono',monospace;font-size:12.5px;">
-          <span style="color:var(--text-muted)">Start: ${item.start_date ? formatDate(item.start_date) : 'N/A'}</span>
-          <span style="font-weight:600;">End: ${formatDate(item.end_date)}</span>
+          <span style="color:var(--text-muted)">Start: ${escapeHtml(item.start_date ? formatDate(item.start_date) : 'N/A')}</span>
+          <span style="font-weight:600;">End: ${escapeHtml(formatDate(item.end_date))}</span>
         </div>
       </td>
-      <td><span class="expiry-badge ${bucket}">${label}</span></td>
-      <td style="font-family:'DM Mono',monospace;font-weight:600;color:var(--accent);">${formatCurrency(item.amount)}</td>
-      <td class="remarks-cell" onclick="toggleRemarksExpand(this)">${item.notes || '—'}</td>
+      <td><span class="expiry-badge ${bucket}">${escapeHtml(label)}</span></td>
+      <td style="font-family:'DM Mono',monospace;font-weight:600;color:var(--accent);">${escapeHtml(formatCurrency(item.amount))}</td>
+      <td class="remarks-cell" onclick="toggleRemarksExpand(this)">${safeNotes}</td>
       <td>
         <div style="display:flex;gap:6px;justify-content:center;">
           ${policyBtn}
@@ -4259,10 +4553,12 @@ function updateSelectedCount() {
 // MESSAGING & BULK DISPATCHER
 // ==============================================
 function buildWhatsAppLink(item) {
-  const template = storage.getItem('whatsapp_template');
-  const phone = item.phone.replace(/[^0-9]/g, '');
+  const template = storage.getItem('whatsapp_template') || DEFAULT_WA_TEMPLATE;
+  const phone = String(item.phone || '').replace(/[^0-9]/g, '');
 
-  const statusStr = item.daysLeft < 0
+  const statusStr = (item.daysLeft === null || item.daysLeft === undefined || isNaN(item.daysLeft))
+    ? `is up for renewal`
+    : item.daysLeft < 0
     ? `has already EXPIRED on ${formatDate(item.end_date)}`
     : item.daysLeft === 0
     ? `expires TODAY!`
@@ -4271,13 +4567,13 @@ function buildWhatsAppLink(item) {
     : `will expire in ${item.daysLeft} days on ${formatDate(item.end_date)}`;
 
   const msg = template
-    .replace(/{name}/g, item.name)
-    .replace(/{vehicle}/g, item.vehicle)
-    .replace(/{plate}/g, item.plate)
-    .replace(/{insurance}/g, item.insurance)
+    .replace(/{name}/g, item.name || '')
+    .replace(/{vehicle}/g, item.vehicle || '')
+    .replace(/{plate}/g, item.plate || '')
+    .replace(/{insurance}/g, item.insurance || '')
     .replace(/{policy}/g, item.policy_no || 'N/A')
     .replace(/{expiry}/g, formatDate(item.end_date))
-    .replace(/{days}/g, item.daysLeft)
+    .replace(/{days}/g, item.daysLeft ?? '')
     .replace(/{remarks}/g, item.notes || 'None')
     .replace(/{expiry_status}/g, statusStr);
 
@@ -4285,11 +4581,11 @@ function buildWhatsAppLink(item) {
 }
 
 function buildWhatsAppBirthdayLink(item) {
-  const template = storage.getItem('birthday_template') || '';
-  const phone = item.phone.replace(/[^0-9]/g, '');
+  const template = storage.getItem('birthday_template') || DEFAULT_BDAY_TEMPLATE;
+  const phone = String(item.phone || '').replace(/[^0-9]/g, '');
 
   const msg = template
-    .replace(/{name}/g, item.name)
+    .replace(/{name}/g, item.name || '')
     .replace(/{remarks}/g, item.notes || 'None')
     .replace(/{dob}/g, item.dob ? formatDate(item.dob) : 'N/A');
 
@@ -4297,14 +4593,16 @@ function buildWhatsAppBirthdayLink(item) {
 }
 
 function markAsSent(id) {
-  const sentSet = new Set(JSON.parse(storage.getItem('waSent') || '[]'));
-  sentSet.add(id);
+  if (!id) return;
+  const sentSet = getWaSentSet();
+  sentSet.add(String(id));
   storage.setItem('waSent', JSON.stringify([...sentSet]));
 
-  const cleanId = id.endsWith('_bday') ? id.slice(0, -5) : id;
-  const item = DATA.find(x => String(x.id) === String(cleanId));
+  const idStr = String(id);
+  const cleanId = idStr.endsWith('_bday') ? idStr.slice(0, -5) : idStr;
+  const item = DATA.find(x => String(x.id) === cleanId);
   if (item) {
-    if (id.endsWith('_bday')) {
+    if (idStr.endsWith('_bday')) {
       logActivity(`🎉 Birthday greeting WhatsApp opened for: ${item.name}`, "info");
     } else {
       logActivity(`💬 WhatsApp opened for client: ${item.name}`, "info");
@@ -4318,7 +4616,7 @@ function markAsSent(id) {
 function checkDailyAlerts(force = false) {
   const bdays = [];
   const renewals = [];
-  const sentSet = new Set(JSON.parse(storage.getItem('waSent') || '[]'));
+  const sentSet = getWaSentSet();
 
   DATA.forEach(item => {
     // Check birthdays
@@ -4327,11 +4625,12 @@ function checkDailyAlerts(force = false) {
     }
 
     // Check renewals due today
-    const exp = new Date(item.end_date);
-    exp.setHours(0,0,0,0);
-    const diff = Math.ceil((exp - SIMULATED_TODAY) / 86400000);
-    if (diff === 0) {
-      renewals.push({ ...item, daysLeft: diff });
+    const exp = parseLocalDate(item.end_date);
+    if (exp) {
+      const diff = Math.ceil((exp - SIMULATED_TODAY) / 86400000);
+      if (diff === 0) {
+        renewals.push({ ...item, daysLeft: diff });
+      }
     }
   });
 
@@ -4352,20 +4651,21 @@ function checkDailyAlerts(force = false) {
         </h3>
         <div style="display: flex; flex-direction: column; gap: 8px;">
           ${bdays.map(item => {
-            const isBdaySent = sentSet.has(item.id + '_bday');
-            const bdayUrl = buildWhatsAppBirthdayLink(item);
+            const safeId = escapeHtml(String(item.id ?? ''));
+            const isBdaySent = sentSet.has(String(item.id) + '_bday');
+            const bdayUrl = escapeHtml(buildWhatsAppBirthdayLink(item));
             const btnBdayClass = isBdaySent ? 'btn-wa-action birthday sent' : 'btn-wa-action birthday';
             const btnText = isBdaySent ? '<i class="fa-solid fa-circle-check"></i> Wished' : '<i class="fa-solid fa-cake-candles"></i> Wish Birthday';
             return `
               <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(217, 70, 239, 0.04); border: 1px solid rgba(217, 70, 239, 0.15); padding: 10px 14px; border-radius: 8px;">
                 <div>
-                  <div style="font-weight: 700; color: var(--text); font-size: 13.5px;">${item.name}</div>
+                  <div style="font-weight: 700; color: var(--text); font-size: 13.5px;">${escapeHtml(item.name || 'Unnamed')}</div>
                   <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">
-                    <i class="fa-solid fa-phone" style="font-size: 10px;"></i> ${item.phone} ${item.notes ? `• 📝 ${item.notes}` : ''}
+                    <i class="fa-solid fa-phone" style="font-size: 10px;"></i> ${escapeHtml(item.phone || 'NO PHONE')} ${item.notes ? `• 📝 ${escapeHtml(item.notes)}` : ''}
                   </div>
                 </div>
                 <div>
-                  <a href="${bdayUrl}" target="_blank" class="${btnBdayClass}" onclick="markAsSent('${item.id}_bday')">${btnText}</a>
+                  <a href="${bdayUrl}" target="_blank" rel="noopener noreferrer" class="${btnBdayClass}" data-id="${safeId}_bday" onclick="markAsSent(this.dataset.id)">${btnText}</a>
                 </div>
               </div>
             `;
@@ -4383,20 +4683,21 @@ function checkDailyAlerts(force = false) {
         </h3>
         <div style="display: flex; flex-direction: column; gap: 8px;">
           ${renewals.map(item => {
-            const isSent = sentSet.has(item.id);
-            const waUrl = buildWhatsAppLink(item);
+            const safeId = escapeHtml(String(item.id ?? ''));
+            const isSent = sentSet.has(String(item.id));
+            const waUrl = escapeHtml(buildWhatsAppLink(item));
             const btnWaClass = isSent ? 'btn-wa-action sent' : 'btn-wa-action';
             const btnText = isSent ? '<i class="fa-solid fa-circle-check"></i> Resend' : '<i class="fa-brands fa-whatsapp"></i> Send';
             return `
               <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(249, 115, 22, 0.04); border: 1px solid rgba(249, 115, 22, 0.15); padding: 10px 14px; border-radius: 8px;">
                 <div>
-                  <div style="font-weight: 700; color: var(--text); font-size: 13.5px;">${item.name}</div>
+                  <div style="font-weight: 700; color: var(--text); font-size: 13.5px;">${escapeHtml(item.name || 'Unnamed')}</div>
                   <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">
-                    🚗 ${item.vehicle} (${item.plate}) • 🏢 ${item.insurance}
+                    🚗 ${escapeHtml(item.vehicle || 'N/A')} (${escapeHtml(item.plate || 'N/A')}) • 🏢 ${escapeHtml(item.insurance || 'N/A')}
                   </div>
                 </div>
                 <div>
-                  <a href="${waUrl}" target="_blank" class="${btnWaClass}" onclick="markAsSent('${item.id}')">${btnText}</a>
+                  <a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="${btnWaClass}" data-id="${safeId}" onclick="markAsSent(this.dataset.id)">${btnText}</a>
                 </div>
               </div>
             `;
@@ -4435,9 +4736,9 @@ function triggerBulkSend() {
       const item = DATA.find(x => String(x.id) === targetId);
       if (item) {
         const link = buildWhatsAppLink(item);
-        window.open(link, '_blank');
+        window.open(link, '_blank', 'noopener,noreferrer');
 
-        const sentSet = new Set(JSON.parse(storage.getItem('waSent') || '[]'));
+        const sentSet = getWaSentSet();
         sentSet.add(targetId);
         storage.setItem('waSent', JSON.stringify([...sentSet]));
       }
@@ -4460,19 +4761,19 @@ function exportExcel() {
   }
 
   try {
-    // Format rows for Excel export
+    // Format rows for Excel export (guarded against spreadsheet formula injection)
     const excelRows = DATA.map((item, index) => ({
       "SR NO.": index + 1,
-      "NAME": item.name,
-      "VEHICAL": item.vehicle,
-      "NUMBER PLATE": item.plate,
-      "INSURANCE": item.insurance,
-      "POLICY NO.": item.policy_no || '—',
-      "START DATE": item.start_date || '—',
-      "END DATE": item.end_date,
+      "NAME": sanitizeSpreadsheetCell(item.name || ''),
+      "VEHICAL": sanitizeSpreadsheetCell(item.vehicle || ''),
+      "NUMBER PLATE": sanitizeSpreadsheetCell(item.plate || ''),
+      "INSURANCE": sanitizeSpreadsheetCell(item.insurance || ''),
+      "POLICY NO.": sanitizeSpreadsheetCell(item.policy_no || '—'),
+      "START DATE": sanitizeSpreadsheetCell(item.start_date || '—'),
+      "END DATE": sanitizeSpreadsheetCell(item.end_date || '—'),
       "PREMIUM AMOUNT": item.amount || 0,
-      "CONTACT NO.": item.phone,
-      "REMARKS": item.notes || '—'
+      "CONTACT NO.": sanitizeSpreadsheetCell(item.phone || ''),
+      "REMARKS": sanitizeSpreadsheetCell(item.notes || '—')
     }));
 
     const worksheet = XLSX.utils.json_to_sheet(excelRows);
@@ -4498,8 +4799,10 @@ function downloadJSONBackup() {
     const url = URL.createObjectURL(blob);
     const dlAnchorElem = document.createElement('a');
     dlAnchorElem.setAttribute("href", url);
-    dlAnchorElem.setAttribute("download", `LedgerBook_Backup_${new Date().toISOString().split('T')[0]}.json`);
+    dlAnchorElem.setAttribute("download", `LedgerBook_Backup_${getLocalTodayStr()}.json`);
+    document.body.appendChild(dlAnchorElem);
     dlAnchorElem.click();
+    document.body.removeChild(dlAnchorElem);
     URL.revokeObjectURL(url);
     showToast("Backup JSON file generated!");
     logActivity("💾 Exported full JSON database register backup", "info");
@@ -4513,6 +4816,21 @@ function triggerJSONBackupSelect() {
   document.getElementById('jsonBackupInput').click();
 }
 
+function resetFiltersAfterRestore() {
+  const searchBox = document.getElementById('searchBox');
+  const monthFilter = document.getElementById('monthFilter');
+  const yearFilter = document.getElementById('targetYearFilter');
+  if (searchBox) searchBox.value = '';
+  if (monthFilter) monthFilter.value = 'all';
+  populateYearFilter(true);
+  if (yearFilter) yearFilter.value = 'all';
+  activeStatusFilter = 'all';
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  const allTab = document.querySelector('.tab[onclick*="\'all\'"]');
+  if (allTab) allTab.classList.add('active');
+  currentPage = 1;
+}
+
 function handleJSONBackupSelect(input) {
   const file = input.files[0];
   if (!file) return;
@@ -4520,57 +4838,105 @@ function handleJSONBackupSelect(input) {
   const reader = new FileReader();
   reader.onload = function(e) {
     try {
-      const parsed = JSON.parse(e.target.result);
-      if (!Array.isArray(parsed)) {
+      const parsedJson = safeJsonParse(e.target.result, null);
+      const rawRecords = extractBackupRecords(parsedJson);
+      if (!rawRecords) {
         showToast("Invalid backup file! Must be a list of records.", true);
+        input.value = '';
         return;
       }
 
-      const isValid = parsed.length === 0 || parsed.every(item => item && typeof item === 'object' && ('name' in item) && ('vehicle' in item));
-      if (!isValid) {
+      const hasValidObjects = rawRecords.length === 0 || rawRecords.every(item =>
+        item && typeof item === 'object' && !Array.isArray(item) &&
+        ('name' in item || 'NAME' in item || 'vehicle' in item || 'VEHICAL' in item || 'plate' in item || 'NUMBER PLATE' in item)
+      );
+      if (!hasValidObjects) {
         showToast("Incorrect ledger backup structure!", true);
+        input.value = '';
         return;
       }
 
-      if (confirm(`You are importing a backup with ${parsed.length} policies. Would you like to OVERWRITE your current database?\n\n(Click 'OK' to OVERWRITE entirely, or click 'Cancel' to MERGE/APPEND records to your current list).`)) {
+      if (confirm(`You are importing a backup with ${rawRecords.length} policies. Would you like to OVERWRITE your current database?\n\n(Click 'OK' to OVERWRITE entirely, or click 'Cancel' to MERGE/APPEND records to your current list).`)) {
         // Overwrite
         (async () => {
-          const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
-          if (isCloudEnabled && firebaseInitialized) {
-            showToast("☁️ Clearing Cloud database for overwrite...");
-            await clearCloudDatabase();
+          isBulkRestoring = true;
+          try {
+            const seenIds = new Set();
+            const normalizedRecords = rawRecords
+              .map(raw => normalizeBackupRecord(raw, seenIds))
+              .filter(Boolean);
+
+            // Pre-register restored IDs before cloud clear to block stale snapshot removals
+            normalizedRecords.forEach(item => uploadingDocIds.add(String(item.id)));
+
+            const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
+            if (isCloudEnabled && firebaseInitialized) {
+              showToast("☁️ Clearing Cloud database for overwrite...");
+              await clearCloudDatabase();
+            }
+
+            DATA = normalizedRecords;
+            await saveAllToIndexedDB(true, true);
+            resetFiltersAfterRestore();
+            applyFiltersAndStats();
+            logActivity(`💾 Restored: Overwrote ledger with ${DATA.length} client files from backup.`, "info");
+            showToast(`Database restored with ${DATA.length} records.`);
+          } catch (restoreErr) {
+            console.error("Overwrite restore failed:", restoreErr);
+            showToast("Failed to restore backup into database!", true);
+            logActivity(`❌ Restore error: ${restoreErr.message || restoreErr}`, "err");
+          } finally {
+            isBulkRestoring = false;
+            input.value = '';
           }
-          DATA = parsed;
-          saveAllToIndexedDB(true, true);
-          logActivity(`💾 Restored: Overwrote ledger with ${parsed.length} client files from backup.`, "info");
-          showToast(`Database restored with ${parsed.length} records.`);
-          setTimeout(() => applyFiltersAndStats(), 200);
         })();
       } else {
         // Merge/Append
-        const initialLength = DATA.length;
-        parsed.forEach(newItem => {
-          const exists = DATA.some(oldItem =>
-            oldItem.name === newItem.name &&
-            oldItem.plate === newItem.plate &&
-            oldItem.end_date === newItem.end_date
-          );
-          if (!exists) {
-            delete newItem.id;
-            newItem._isNew = true; // Mark as new for cloud sync
-            DATA.push(newItem);
+        (async () => {
+          isBulkRestoring = true;
+          try {
+            const seenIds = new Set(DATA.map(item => String(item.id)));
+            const initialLength = DATA.length;
+            const normKey = (item) => [
+              String(item.name || '').trim().toLowerCase(),
+              formatPlateNumber(item.plate || ''),
+              normalizeDateString(item.end_date || '')
+            ].join('|');
+            const existingKeys = new Set(DATA.map(normKey));
+
+            rawRecords.forEach(rawItem => {
+              const normalized = normalizeBackupRecord(rawItem);
+              if (!normalized) return;
+              const key = normKey(normalized);
+              if (!existingKeys.has(key)) {
+                normalized.id = generateUniqueId();
+                seenIds.add(normalized.id);
+                normalized._isNew = true;
+                existingKeys.add(key);
+                DATA.push(normalized);
+              }
+            });
+
+            await saveAllToIndexedDB(true, false);
+            const addedCount = DATA.length - initialLength;
+            resetFiltersAfterRestore();
+            applyFiltersAndStats();
+            logActivity(`💾 Merged: Appended ${addedCount} new client files from backup.`, "info");
+            showToast(`Merged: Added ${addedCount} records.`);
+          } catch (mergeErr) {
+            console.error("Merge restore failed:", mergeErr);
+            showToast("Failed to merge backup records!", true);
+            logActivity(`❌ Merge error: ${mergeErr.message || mergeErr}`, "err");
+          } finally {
+            isBulkRestoring = false;
+            input.value = '';
           }
-        });
-        saveAllToIndexedDB(true, false);
-        const addedCount = DATA.length - initialLength;
-        logActivity(`💾 Merged: Appended ${addedCount} new client files from backup.`, "info");
-        showToast(`Merged: Added ${addedCount} records.`);
-        setTimeout(() => applyFiltersAndStats(), 200);
+        })();
       }
-      input.value = '';
     } catch(err) {
       showToast("Failed to parse JSON backup file!", true);
       logActivity(`❌ Restore error: ${err.message}`, "err");
+      input.value = '';
     }
   };
   reader.readAsText(file);
@@ -4740,13 +5106,31 @@ function saveSecuritySettings() {
 
   // Save Google Drive configuration
   const gdEnabled = document.getElementById('settingsGoogleDriveEnabled').checked;
+  const gdUrlRaw = document.getElementById('settingsGoogleDriveWebAppUrl').value.trim();
+  if (gdEnabled && gdUrlRaw) {
+    try {
+      const parsed = new URL(gdUrlRaw);
+      if (parsed.protocol !== 'https:') {
+        showToast("❌ Google Apps Script Web App URL must use https://", true);
+        return;
+      }
+    } catch (e) {
+      showToast("❌ Invalid Google Apps Script Web App URL.", true);
+      return;
+    }
+  }
   storage.setItem('MMC_GDRIVE_ENABLED', gdEnabled ? "true" : "false");
-  storage.setItem('MMC_GDRIVE_WEBAPP_URL', document.getElementById('settingsGoogleDriveWebAppUrl').value.trim());
+  storage.setItem('MMC_GDRIVE_WEBAPP_URL', gdUrlRaw);
   storage.setItem('MMC_GDRIVE_FOLDER_ID', document.getElementById('settingsGoogleDriveFolderId').value.trim());
 
   // Re-initialize Firebase if enabled
   if (fbEnabled) {
-    initFirebase();
+    if (initFirebase() && !cloudUnsubscribe && dbInstance) {
+      loadAllRecordsFromDB();
+    }
+  } else if (cloudUnsubscribe) {
+    try { cloudUnsubscribe(); } catch (e) {}
+    cloudUnsubscribe = null;
   }
 
   closeModal('securitySettingsModal');
@@ -4827,29 +5211,35 @@ async function clearCloudDatabase() {
 
   try {
     const querySnapshot = await dbCloud.collection("policies").get();
-    const batch = dbCloud.batch();
+    const docs = querySnapshot.docs;
+    const CHUNK_SIZE = 450;
 
-    for (const doc of querySnapshot.docs) {
-      const dbId = doc.id;
-      const data = doc.data();
+    for (let i = 0; i < docs.length; i += CHUNK_SIZE) {
+      const batch = dbCloud.batch();
+      const slice = docs.slice(i, i + CHUNK_SIZE);
 
-      // Delete document
-      batch.delete(doc.ref);
+      for (const doc of slice) {
+        const dbId = doc.id;
+        const data = doc.data();
 
-      // Delete files from storage if we have storageCloud
-      if (storageCloud) {
-        if (data.policy_doc) {
-          storageCloud.ref().child(`policies/${dbId}/policy_doc`).delete().catch(()=>{});
-        }
-        if (Array.isArray(data.kyc_docs)) {
-          data.kyc_docs.forEach((docItem, dIdx) => {
-            storageCloud.ref().child(`policies/${dbId}/kyc_doc_${dIdx}`).delete().catch(()=>{});
-          });
+        batch.delete(doc.ref);
+
+        // Delete files from storage if we have storageCloud
+        if (storageCloud) {
+          if (data.policy_doc) {
+            storageCloud.ref().child(`policies/${dbId}/policy_doc`).delete().catch(()=>{});
+          }
+          if (Array.isArray(data.kyc_docs)) {
+            data.kyc_docs.forEach((docItem, dIdx) => {
+              storageCloud.ref().child(`policies/${dbId}/kyc_doc_${dIdx}`).delete().catch(()=>{});
+            });
+          }
         }
       }
+
+      await batch.commit();
     }
 
-    await batch.commit();
     logActivity("☁️ Cloud registry database wiped completely.", "err");
   } catch(err) {
     console.error("Error clearing cloud database:", err);
@@ -4892,34 +5282,57 @@ function recompressJpegDataUrl(dataUrl, quality) {
   });
 }
 
-// Re-compress a doc's image payload (data or pages[]) until it fits targetBytes.
+// Re-compress a doc's image/PDF payload (data or pages[]) until it fits targetBytes.
 // Returns a new doc object safe for Firestore; original is untouched.
 async function recompressDocToFit(doc, targetBytes) {
   if (!doc) return doc;
 
-  // Binary-search approach: try qualities from 0.40 down to 0.22
+  let workingDoc = doc;
+
+  // Convert oversized legacy raw PDF data URLs into compressed JPEG page arrays
+  if (!workingDoc.isMultiPage && workingDoc.data &&
+      (workingDoc.data.startsWith('data:application/pdf') || getDocType(workingDoc) === 'application/pdf')) {
+    try {
+      const pdfPages = await compressPdfDataUrlToPages(workingDoc.data);
+      if (Array.isArray(pdfPages) && pdfPages.length > 0) {
+        workingDoc = {
+          name: workingDoc.name,
+          type: 'application/pdf',
+          isMultiPage: true,
+          pages: pdfPages
+        };
+        if (JSON.stringify(pdfPages).length <= targetBytes) {
+          return workingDoc;
+        }
+      }
+    } catch (pdfErr) {
+      console.warn("Legacy PDF recompression failed:", pdfErr);
+    }
+  }
+
+  // Try qualities from 0.40 down to 0.22
   for (let quality = 0.40; quality >= 0.22; quality -= 0.06) {
-    if (doc.isMultiPage && Array.isArray(doc.pages) && doc.pages.length > 0) {
+    if (workingDoc.isMultiPage && Array.isArray(workingDoc.pages) && workingDoc.pages.length > 0) {
       const recompressedPages = await Promise.all(
-        doc.pages.map(async page => ({
+        workingDoc.pages.map(async page => ({
           ...page,
           data: await recompressJpegDataUrl(page.data, quality)
         }))
       );
       const recompressedSize = JSON.stringify(recompressedPages).length;
       if (recompressedSize <= targetBytes) {
-        return { ...doc, pages: recompressedPages };
+        return { ...workingDoc, pages: recompressedPages };
       }
-    } else if (doc.data) {
-      const recompressedData = await recompressJpegDataUrl(doc.data, quality);
+    } else if (workingDoc.data && workingDoc.data.startsWith('data:image/')) {
+      const recompressedData = await recompressJpegDataUrl(workingDoc.data, quality);
       if (recompressedData.length <= targetBytes) {
-        return { ...doc, data: recompressedData };
+        return { ...workingDoc, data: recompressedData };
       }
     } else {
-      break; // no image data to compress
+      break;
     }
   }
-  return doc; // best-effort: return original (Firestore write may still fail but we tried)
+  return workingDoc;
 }
 
 async function uploadPolicyToFirebase(entry) {
@@ -4987,13 +5400,21 @@ async function uploadPolicyToFirebase(entry) {
     }
 
     // Existing oversized doc (or new upload where Storage failed):
-    // Re-compress the JPEG data to fit the remaining budget.
+    // Re-compress the JPEG/PDF data to fit the remaining budget.
     // Cloud gets compressed version; local keeps the higher-quality original.
     showToast(`🗜️ Re-compressing ${doc.name || 'document'} to fit cloud limit...`);
     const recompressed = await recompressDocToFit(cleanDoc, budgetRemaining);
     const newSize = recompressed.isMultiPage
       ? JSON.stringify(recompressed.pages || []).length
       : (recompressed.data ? recompressed.data.length : 0);
+
+    if (newSize > budgetRemaining || budgetRemaining <= 0) {
+      return {
+        cloudDoc: { name: cleanDoc.name || 'Document', type: cleanDoc.type || '', localOnly: true },
+        localDoc: cleanDoc,
+        size: 0
+      };
+    }
 
     return {
       cloudDoc: recompressed, // compressed for Firestore
@@ -5097,6 +5518,10 @@ async function uploadFileToGoogleDrive(doc) {
   if (!webAppUrl) {
     throw new Error("Google Apps Script Web App URL is not configured.");
   }
+  const parsedWebApp = new URL(webAppUrl);
+  if (parsedWebApp.protocol !== 'https:') {
+    throw new Error("Google Apps Script Web App URL must use HTTPS.");
+  }
 
   let base64 = doc.data;
   let mimeType = doc.type;
@@ -5134,7 +5559,11 @@ async function uploadFileToGoogleDrive(doc) {
     throw new Error(result.error || "Google Apps Script returned failure.");
   }
 
-  return result.fileUrl;
+  const safeResultUrl = sanitizeSafeUrl(result.fileUrl);
+  if (!safeResultUrl) {
+    throw new Error("Google Apps Script returned an invalid file URL.");
+  }
+  return safeResultUrl;
 }
 
 function uploadBase64ToStorage(path, doc) {
@@ -5225,25 +5654,34 @@ async function syncLocalToCloud() {
   logActivity(`☁️ Manual Bulk Sync: Uploaded ${successCount} records to Firebase Cloud database.`, "info");
 }
 
-function populateYearFilter() {
+function populateYearFilter(forceAll = false) {
   const select = document.getElementById('targetYearFilter');
   if (!select) return;
 
+  const previousValue = forceAll ? 'all' : (select.value || 'all');
   select.innerHTML = '';
 
   // All Years option
   const optAll = document.createElement('option');
   optAll.value = 'all';
   optAll.textContent = 'All Years';
-  optAll.selected = true; // Select "All Years" by default!
   select.appendChild(optAll);
 
-  // Populate from 2026 to current year + 30 years dynamically!
-  const startYear = 2026;
+  // Include 2024, 2025, and any older years present in DATA up to current year + 30
+  let minYear = 2024;
+  if (Array.isArray(DATA)) {
+    DATA.forEach(item => {
+      const exp = parseLocalDate(item.end_date);
+      if (exp) {
+        const y = exp.getFullYear();
+        if (y >= 2000 && y < minYear) minYear = y;
+      }
+    });
+  }
   const currentYear = new Date().getFullYear();
   const endYear = Math.max(currentYear + 30, 2056);
 
-  for (let year = startYear; year <= endYear; year++) {
+  for (let year = minYear; year <= endYear; year++) {
     const opt = document.createElement('option');
     opt.value = String(year);
 
@@ -5252,13 +5690,16 @@ function populateYearFilter() {
     opt.textContent = `${year} Fiscal${isLeap ? ' (Leap)' : ''}`;
     select.appendChild(opt);
   }
+
+  const hasPrevious = Array.from(select.options).some(o => o.value === previousValue);
+  select.value = hasPrevious ? previousValue : 'all';
 }
 
 // Initialization
 document.addEventListener('DOMContentLoaded', () => {
 
 
-  populateYearFilter();
+  populateYearFilter(true);
   initDatabase();
   updateSimulatedDate();
 
