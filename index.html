@@ -1294,7 +1294,10 @@
         <img src="logo.png" alt="Midas Money Care Logo" style="max-width: 100%; max-height: 75px; object-fit: contain; filter: drop-shadow(0 2px 4px rgba(148, 163, 184, 0.08));">
       </div>
       <div class="brand-text" style="width: 100%;">
-        <h1 style="font-size: 14.5px; font-weight: 700; color: var(--text); letter-spacing: -0.2px; text-transform: uppercase;">Midas Money Care</h1>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+          <h1 style="font-size: 14.5px; font-weight: 700; color: var(--text); letter-spacing: -0.2px; text-transform: uppercase;">Midas Money Care</h1>
+          <span style="font-size: 10px; font-family: 'DM Mono', monospace; color: var(--accent); background: var(--accent-glow); padding: 1px 6px; border-radius: 6px; font-weight: 600;">v1.9.1</span>
+        </div>
         <p id="todayDateLabel" style="margin-top: 2px;">Loading date...</p>
         <button class="btn btn-secondary" onclick="checkDailyAlerts(true)" style="margin-top:8px; width:100%; display:inline-flex; align-items:center; justify-content:center; gap:6px; font-size:11.5px; padding:6px 10px; border-color:var(--purple); color:var(--purple); background:rgba(124,58,237,0.05); cursor:pointer;">
           <i class="fa-solid fa-bell"></i> Today Activity
@@ -1913,7 +1916,7 @@ if (typeof firebase !== 'undefined') {
 // AUTO-CACHE BUSTER & APP INITIALIZATION
 // =====================================================
 // Auto-Cache Buster Version Verification
-const CURRENT_VERSION = "1.9.0";
+const CURRENT_VERSION = "1.9.1";
 
 (async function checkAndBustCache() {
   if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1" || window.location.protocol === "file:") {
@@ -2127,18 +2130,18 @@ function normalizeBackupRecord(raw, seenIds = null) {
     return '';
   };
 
-  const name = String(pick('name', 'NAME', 'client_name', 'Client Name') || '').trim();
-  const vehicle = String(pick('vehicle', 'VEHICAL', 'VEHICLE', 'vehicle_model', 'Vehicle') || '').trim();
-  const plateRaw = pick('plate', 'NUMBER PLATE', 'PLATE', 'reg_no');
+  const name = String(pick('name', 'NAME', 'client_name', 'clientName', 'fullName', 'customer_name', 'Client Name') || '').trim();
+  const vehicle = String(pick('vehicle', 'VEHICAL', 'VEHICLE', 'vehicle_model', 'vehicle_name', 'Vehicle') || '').trim();
+  const plateRaw = pick('plate', 'NUMBER PLATE', 'PLATE', 'reg_no', 'registration_number');
   const plate = plateRaw ? formatPlateNumber(plateRaw) : '';
   const insurance = String(pick('insurance', 'INSURANCE', 'provider', 'insurer') || '').trim();
   const policyNo = String(pick('policy_no', 'POLICY NO.', 'POLICY NO', 'policyNo') || '').trim();
   const startDate = normalizeDateString(pick('start_date', 'START DATE', 'startDate'));
-  const endDate = normalizeDateString(pick('end_date', 'END DATE', 'expiry_date', 'expiry', 'endDate'));
+  const endDate = normalizeDateString(pick('end_date', 'END DATE', 'expiry_date', 'expiryDate', 'expiry', 'endDate'));
   const dob = normalizeDateString(pick('dob', 'DOB', 'date_of_birth'));
   const rawAmt = pick('amount', 'PREMIUM AMOUNT', 'premium', 'AMOUNT');
   const parsedAmt = rawAmt === '' || rawAmt === '—' ? '' : (isNaN(Number(rawAmt)) ? '' : Number(rawAmt));
-  const phoneRaw = pick('phone', 'CONTACT NO.', 'CONTACT NO', 'mobile', 'PHONE');
+  const phoneRaw = pick('phone', 'CONTACT NO.', 'CONTACT NO', 'mobile', 'contact', 'PHONE');
   const phone = phoneRaw !== '' ? String(phoneRaw).trim() : '';
   const notesRaw = pick('notes', 'REMARKS', 'remarks', 'NOTES');
   const notes = notesRaw === '—' ? '' : String(notesRaw || '').trim();
@@ -2173,11 +2176,28 @@ function normalizeBackupRecord(raw, seenIds = null) {
   return normalized;
 }
 
+function isPolicyLikeObject(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const recognizedKeys = [
+    'name', 'NAME', 'client_name', 'clientName', 'fullName', 'customer_name', 'Client Name',
+    'vehicle', 'VEHICAL', 'VEHICLE', 'vehicle_model', 'vehicle_name', 'Vehicle',
+    'plate', 'NUMBER PLATE', 'PLATE', 'reg_no', 'registration_number',
+    'end_date', 'END DATE', 'expiry_date', 'expiryDate', 'expiry', 'endDate',
+    'phone', 'CONTACT NO.', 'CONTACT NO', 'mobile', 'contact', 'PHONE',
+    'policy_no', 'POLICY NO.', 'POLICY NO', 'policyNo'
+  ];
+  return recognizedKeys.some(k => Object.prototype.hasOwnProperty.call(item, k));
+}
+
 function extractBackupRecords(parsed) {
   if (Array.isArray(parsed)) return parsed;
   if (parsed && typeof parsed === 'object') {
     for (const key of ['policies', 'records', 'data', 'ledger']) {
       if (Array.isArray(parsed[key])) return parsed[key];
+    }
+    const entries = Object.entries(parsed);
+    if (entries.length > 0 && entries.every(([, v]) => isPolicyLikeObject(v))) {
+      return entries.map(([key, val]) => ({ id: val.id ?? key, ...val }));
     }
   }
   return null;
@@ -2296,125 +2316,132 @@ function loadAllRecordsFromDB() {
     applyFiltersAndStats();
 
     // Cloud Sync pull check
-    const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
-    if (isCloudEnabled && initFirebase()) {
-      if (cloudUnsubscribe) {
-        try { cloudUnsubscribe(); } catch(unsubErr) {}
-        cloudUnsubscribe = null;
+    attachCloudSyncListener();
+  };
+}
+
+function detachCloudSyncListener() {
+  if (cloudUnsubscribe) {
+    try { cloudUnsubscribe(); } catch (unsubErr) {}
+    cloudUnsubscribe = null;
+  }
+}
+
+function attachCloudSyncListener() {
+  const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
+  if (!isCloudEnabled || !initFirebase()) return;
+
+  detachCloudSyncListener();
+  logActivity("☁️ Connecting to cloud registry sync...", "info");
+
+  let isFirstLoad = true;
+
+  cloudUnsubscribe = dbCloud.collection("policies").onSnapshot((querySnapshot) => {
+    if (isBulkRestoring) {
+      return;
+    }
+
+    if (isFirstLoad) {
+      isFirstLoad = false;
+
+      if (querySnapshot.empty && DATA.length > 0) {
+        // Cloud is empty, but local has data!
+        // Automatically push all local records to the cloud!
+        logActivity(`☁️ Auto Migration: Pushing ${DATA.length} local records to empty cloud...`, "info");
+        syncRecordsToCloudBatch(DATA).catch(err => console.error(err));
+        return;
       }
-      logActivity("☁️ Connecting to cloud registry sync...", "info");
+    }
 
-      let isFirstLoad = true;
+    const syncTx = dbInstance.transaction([STORE_NAME], 'readwrite');
+    const syncStore = syncTx.objectStore(STORE_NAME);
+    let hasChanges = false;
 
-      cloudUnsubscribe = dbCloud.collection("policies").onSnapshot((querySnapshot) => {
-        if (isBulkRestoring) {
+    querySnapshot.docChanges().forEach((change) => {
+      const doc = change.doc;
+      const cloudRaw = doc.data();
+      cloudRaw.id = doc.id;
+      const cloudItem = normalizeBackupRecord(cloudRaw);
+      if (!cloudItem) return;
+      const docIdStr = String(cloudItem.id);
+
+      if (change.type === "added" || change.type === "modified") {
+        if (uploadingDocIds.has(docIdStr)) {
+          // Retain local unsynced copy while uploading is in progress
           return;
         }
 
-        if (isFirstLoad) {
-          isFirstLoad = false;
+        const localIndex = DATA.findIndex(item => String(item.id) === docIdStr);
+        const localItem = localIndex > -1 ? DATA[localIndex] : null;
 
-          if (querySnapshot.empty && DATA.length > 0) {
-            // Cloud is empty, but local has data!
-            // Automatically push all local records to the cloud!
-            logActivity(`☁️ Auto Migration: Pushing ${DATA.length} local records to empty cloud...`, "info");
-            syncRecordsToCloudBatch(DATA).catch(err => console.error(err));
-            return;
+        // Start from cloud data — cloud is the source of truth for metadata and URLs
+        let mergedItem = { ...cloudItem };
+
+        if (localItem) {
+          // Merge policy_doc: prefer local binary (data/pages) over cloud if present,
+          // but NEVER force undefined onto the merged object
+          if (cloudItem.policy_doc) {
+            const localDoc = localItem.policy_doc || {};
+            const merged = { ...cloudItem.policy_doc };
+            const localData = localDoc.data;
+            const localPages = localDoc.pages;
+            if (localData !== undefined && localData !== null) merged.data = localData;
+            if (localPages !== undefined && localPages !== null) merged.pages = localPages;
+            mergedItem.policy_doc = merged;
+          }
+
+          // Merge kyc_docs array: same logic — only copy local binary if it exists
+          if (Array.isArray(cloudItem.kyc_docs)) {
+            mergedItem.kyc_docs = cloudItem.kyc_docs.map((cloudKyc, kIdx) => {
+              if (!cloudKyc) return cloudKyc;
+              const localKycs = Array.isArray(localItem.kyc_docs) ? localItem.kyc_docs : [];
+              const localKyc = localKycs[kIdx] || {};
+              const merged = { ...cloudKyc };
+              const localData = localKyc.data;
+              const localPages = localKyc.pages;
+              if (localData !== undefined && localData !== null) merged.data = localData;
+              if (localPages !== undefined && localPages !== null) merged.pages = localPages;
+              return merged;
+            });
+            mergedItem.kyc_doc = mergedItem.kyc_docs.length > 0 ? mergedItem.kyc_docs[0] : null;
           }
         }
 
-        const syncTx = dbInstance.transaction([STORE_NAME], 'readwrite');
-        const syncStore = syncTx.objectStore(STORE_NAME);
-        let hasChanges = false;
+        if (localIndex > -1) {
+          DATA[localIndex] = mergedItem;
+        } else {
+          DATA.push(mergedItem);
+        }
 
-        querySnapshot.docChanges().forEach((change) => {
-          const doc = change.doc;
-          const cloudRaw = doc.data();
-          cloudRaw.id = doc.id;
-          const cloudItem = normalizeBackupRecord(cloudRaw);
-          if (!cloudItem) return;
-          const docIdStr = String(cloudItem.id);
+        syncStore.put(mergedItem);
+        hasChanges = true;
+      }
 
-          if (change.type === "added" || change.type === "modified") {
-            if (uploadingDocIds.has(docIdStr)) {
-              // Retain local unsynced copy while uploading is in progress
-              return;
-            }
+      if (change.type === "removed") {
+        if (uploadingDocIds.has(docIdStr)) {
+          return;
+        }
+        const localIndex = DATA.findIndex(item => String(item.id) === docIdStr);
+        if (localIndex > -1) {
+          DATA.splice(localIndex, 1);
+        }
+        syncStore.delete(cloudItem.id);
+        hasChanges = true;
+      }
+    });
 
-            const localIndex = DATA.findIndex(item => String(item.id) === docIdStr);
-            const localItem = localIndex > -1 ? DATA[localIndex] : null;
+    syncTx.oncomplete = function() {
+      if (hasChanges) {
+        populateYearFilter();
+        applyFiltersAndStats();
+      }
+    };
 
-            // Start from cloud data — cloud is the source of truth for metadata and URLs
-            let mergedItem = { ...cloudItem };
-
-            if (localItem) {
-              // Merge policy_doc: prefer local binary (data/pages) over cloud if present,
-              // but NEVER force undefined onto the merged object
-              if (cloudItem.policy_doc) {
-                const localDoc = localItem.policy_doc || {};
-                const merged = { ...cloudItem.policy_doc };
-                // Only override if local actually has a real value
-                const localData = localDoc.data;
-                const localPages = localDoc.pages;
-                if (localData !== undefined && localData !== null) merged.data = localData;
-                if (localPages !== undefined && localPages !== null) merged.pages = localPages;
-                mergedItem.policy_doc = merged;
-              }
-
-              // Merge kyc_docs array: same logic — only copy local binary if it exists
-              if (Array.isArray(cloudItem.kyc_docs)) {
-                mergedItem.kyc_docs = cloudItem.kyc_docs.map((cloudKyc, kIdx) => {
-                  if (!cloudKyc) return cloudKyc;
-                  const localKycs = Array.isArray(localItem.kyc_docs) ? localItem.kyc_docs : [];
-                  const localKyc = localKycs[kIdx] || {};
-                  const merged = { ...cloudKyc };
-                  const localData = localKyc.data;
-                  const localPages = localKyc.pages;
-                  if (localData !== undefined && localData !== null) merged.data = localData;
-                  if (localPages !== undefined && localPages !== null) merged.pages = localPages;
-                  return merged;
-                });
-                mergedItem.kyc_doc = mergedItem.kyc_docs.length > 0 ? mergedItem.kyc_docs[0] : null;
-              }
-            }
-
-            if (localIndex > -1) {
-              DATA[localIndex] = mergedItem;
-            } else {
-              DATA.push(mergedItem);
-            }
-
-            syncStore.put(mergedItem);
-            hasChanges = true;
-          }
-
-          if (change.type === "removed") {
-            if (uploadingDocIds.has(docIdStr)) {
-              return;
-            }
-            const localIndex = DATA.findIndex(item => String(item.id) === docIdStr);
-            if (localIndex > -1) {
-              DATA.splice(localIndex, 1);
-            }
-            syncStore.delete(cloudItem.id);
-            hasChanges = true;
-          }
-        });
-
-        syncTx.oncomplete = function() {
-          if (hasChanges) {
-            populateYearFilter();
-            applyFiltersAndStats();
-          }
-        };
-
-        logActivity(`☁️ Cloud Synced: Incremental live sync completed.`, "info");
-      }, (err) => {
-        console.error("Firebase read error: ", err);
-        logActivity("❌ Cloud Sync connection offline! Using local offline ledger.", "err");
-      });
-    }
-  };
+    logActivity(`☁️ Cloud Synced: Incremental live sync completed.`, "info");
+  }, (err) => {
+    console.error("Firebase read error: ", err);
+    logActivity("❌ Cloud Sync connection offline! Using local offline ledger.", "err");
+  });
 }
 
 function fetchRecords(store) {
@@ -3371,6 +3398,7 @@ function logActivity(text, type = "default") {
   row.appendChild(msgSpan);
 
   ledger.insertBefore(row, ledger.firstChild);
+  ledger.scrollTop = 0;
 
   // Cap ledger items to 50
   if (ledger.childNodes.length > 50) {
@@ -4846,41 +4874,45 @@ function handleJSONBackupSelect(input) {
         return;
       }
 
-      const hasValidObjects = rawRecords.length === 0 || rawRecords.every(item =>
-        item && typeof item === 'object' && !Array.isArray(item) &&
-        ('name' in item || 'NAME' in item || 'vehicle' in item || 'VEHICAL' in item || 'plate' in item || 'NUMBER PLATE' in item)
-      );
-      if (!hasValidObjects) {
+      const validRawRecords = rawRecords.filter(isPolicyLikeObject);
+      if (rawRecords.length > 0 && validRawRecords.length === 0) {
         showToast("Incorrect ledger backup structure!", true);
         input.value = '';
         return;
       }
 
-      if (confirm(`You are importing a backup with ${rawRecords.length} policies. Would you like to OVERWRITE your current database?\n\n(Click 'OK' to OVERWRITE entirely, or click 'Cancel' to MERGE/APPEND records to your current list).`)) {
+      if (confirm(`You are importing a backup with ${validRawRecords.length} policies. Would you like to OVERWRITE your current database?\n\n(Click 'OK' to OVERWRITE entirely, or click 'Cancel' to MERGE/APPEND records to your current list).`)) {
         // Overwrite
         (async () => {
           isBulkRestoring = true;
           try {
             const seenIds = new Set();
-            const normalizedRecords = rawRecords
+            const normalizedRecords = validRawRecords
               .map(raw => normalizeBackupRecord(raw, seenIds))
               .filter(Boolean);
 
-            // Pre-register restored IDs before cloud clear to block stale snapshot removals
+            // Detach live snapshot listener and pre-register IDs before clearing cloud
+            detachCloudSyncListener();
             normalizedRecords.forEach(item => uploadingDocIds.add(String(item.id)));
 
-            const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
-            if (isCloudEnabled && firebaseInitialized) {
-              showToast("☁️ Clearing Cloud database for overwrite...");
-              await clearCloudDatabase();
-            }
-
+            // Apply restored records locally first so portal updates immediately even if cloud is slow/offline
             DATA = normalizedRecords;
-            await saveAllToIndexedDB(true, true);
+            await saveAllToIndexedDB(false, true);
             resetFiltersAfterRestore();
             applyFiltersAndStats();
             logActivity(`💾 Restored: Overwrote ledger with ${DATA.length} client files from backup.`, "info");
             showToast(`Database restored with ${DATA.length} records.`);
+
+            const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
+            if (isCloudEnabled && firebaseInitialized) {
+              showToast("☁️ Syncing restored backup to Cloud...");
+              Promise.race([
+                clearCloudDatabase(),
+                new Promise(resolve => setTimeout(resolve, 4000))
+              ]).then(() => syncRecordsToCloudBatch(DATA))
+                .catch(err => console.warn("Cloud restore sync error:", err))
+                .finally(() => attachCloudSyncListener());
+            }
           } catch (restoreErr) {
             console.error("Overwrite restore failed:", restoreErr);
             showToast("Failed to restore backup into database!", true);
@@ -4904,7 +4936,7 @@ function handleJSONBackupSelect(input) {
             ].join('|');
             const existingKeys = new Set(DATA.map(normKey));
 
-            rawRecords.forEach(rawItem => {
+            validRawRecords.forEach(rawItem => {
               const normalized = normalizeBackupRecord(rawItem);
               if (!normalized) return;
               const key = normKey(normalized);
@@ -5125,12 +5157,14 @@ function saveSecuritySettings() {
 
   // Re-initialize Firebase if enabled
   if (fbEnabled) {
-    if (initFirebase() && !cloudUnsubscribe && dbInstance) {
-      loadAllRecordsFromDB();
+    if (!cloudUnsubscribe && dbInstance) {
+      attachCloudSyncListener();
+    } else {
+      initFirebase();
     }
-  } else if (cloudUnsubscribe) {
-    try { cloudUnsubscribe(); } catch (e) {}
-    cloudUnsubscribe = null;
+  } else {
+    detachCloudSyncListener();
+    firebaseInitialized = false;
   }
 
   closeModal('securitySettingsModal');
@@ -5148,6 +5182,7 @@ let storageCloud = null;
 function initFirebase() {
   const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
   if (!isCloudEnabled) return false;
+  if (firebaseInitialized && dbCloud) return true;
 
   try {
     if (firebase.apps.length === 0) {
