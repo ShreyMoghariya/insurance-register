@@ -1296,7 +1296,7 @@
       <div class="brand-text" style="width: 100%;">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
           <h1 style="font-size: 14.5px; font-weight: 700; color: var(--text); letter-spacing: -0.2px; text-transform: uppercase;">Midas Money Care</h1>
-          <span style="font-size: 10px; font-family: 'DM Mono', monospace; color: var(--accent); background: var(--accent-glow); padding: 1px 6px; border-radius: 6px; font-weight: 600;">v1.9.1</span>
+          <span style="font-size: 10px; font-family: 'DM Mono', monospace; color: var(--accent); background: var(--accent-glow); padding: 1px 6px; border-radius: 6px; font-weight: 600;">v2.0.0</span>
         </div>
         <p id="todayDateLabel" style="margin-top: 2px;">Loading date...</p>
         <button class="btn btn-secondary" onclick="checkDailyAlerts(true)" style="margin-top:8px; width:100%; display:inline-flex; align-items:center; justify-content:center; gap:6px; font-size:11.5px; padding:6px 10px; border-color:var(--purple); color:var(--purple); background:rgba(124,58,237,0.05); cursor:pointer;">
@@ -1835,6 +1835,36 @@
           </div>
         </div>
       </div>
+
+      <!-- Telegram Private Channel Document Storage (Free & Low Bandwidth) -->
+      <div style="padding-top:14px; margin-top:14px; border-top:1px dashed var(--border);">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <span style="font-size:12.5px; font-weight:700; color:var(--text);"><i class="fa-brands fa-telegram" style="color:#0284c7;"></i> Telegram Channel Document Storage</span>
+          <label style="display:flex; align-items:center; gap:6px; font-size:11px; cursor:pointer; font-weight: 600;">
+            <input type="checkbox" id="settingsTelegramEnabled" style="cursor:pointer;" onchange="toggleTelegramInputs(this.checked)">
+            Enable Telegram Storage
+          </label>
+        </div>
+        <p style="font-size:10.5px; color:var(--text-muted); margin-bottom:10px;">Store all Policy PDFs &amp; KYC docs inside your private Telegram channel via a Cloudflare Worker relay. Firestore keeps only text metadata + file ID (~1 KB), saving Firestore bandwidth.</p>
+
+        <div id="telegramFields" style="display:none;">
+          <div class="form-row">
+            <div class="form-group" style="flex:2;">
+              <label>Cloudflare Worker URL *</label>
+              <input type="url" class="form-input" id="settingsTelegramWorkerUrl" placeholder="https://mmc-docs.your-name.workers.dev">
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:10px;">
+            <div class="form-group" style="flex:2;">
+              <label>Worker Access Secret *</label>
+              <input type="password" class="form-input" id="settingsTelegramAccessSecret" placeholder="Your ACCESS_SECRET configured in Cloudflare">
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; margin-top:10px;">
+            <button type="button" class="btn btn-secondary" onclick="testTelegramConnection()" style="font-size:11px; padding:6px 12px; height:auto; width:auto; border-color:var(--accent); color:var(--accent); background:rgba(2,132,199,0.06);"><i class="fa-brands fa-telegram"></i> Test Telegram Connection</button>
+          </div>
+        </div>
+      </div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('securitySettingsModal')">Cancel</button>
@@ -1871,7 +1901,10 @@ const KEYS_TO_MIGRATE = [
   'MMC_FIREBASE_MEASUREMENT_ID',
   'MMC_GDRIVE_ENABLED',
   'MMC_GDRIVE_WEBAPP_URL',
-  'MMC_GDRIVE_FOLDER_ID'
+  'MMC_GDRIVE_FOLDER_ID',
+  'MMC_TG_ENABLED',
+  'MMC_TG_WORKER_URL',
+  'MMC_TG_ACCESS_SECRET'
 ];
 
 KEYS_TO_MIGRATE.forEach(key => {
@@ -1916,7 +1949,7 @@ if (typeof firebase !== 'undefined') {
 // AUTO-CACHE BUSTER & APP INITIALIZATION
 // =====================================================
 // Auto-Cache Buster Version Verification
-const CURRENT_VERSION = "1.9.1";
+const CURRENT_VERSION = "2.0.0";
 
 (async function checkAndBustCache() {
   if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1" || window.location.protocol === "file:") {
@@ -2105,6 +2138,9 @@ function sanitizeImportedDoc(doc) {
       }));
   }
   if (doc.isMultiPageCloud) clean.isMultiPageCloud = true;
+  if (doc.isMultiPageTelegram) clean.isMultiPageTelegram = true;
+  if (typeof doc.tgFileId === 'string' && doc.tgFileId.trim()) clean.tgFileId = doc.tgFileId.trim();
+  if (doc.tgMsgId !== undefined && doc.tgMsgId !== null && doc.tgMsgId !== '') clean.tgMsgId = doc.tgMsgId;
   if (doc.localOnly) clean.localOnly = true;
   return clean;
 }
@@ -2476,6 +2512,8 @@ async function syncRecordsToCloudBatch(items, concurrency = 4) {
   if (!isCloudEnabled || !firebaseInitialized || !Array.isArray(items) || items.length === 0) {
     return;
   }
+  const tgActive = isTelegramStorageEnabled();
+  const effectiveConcurrency = tgActive ? 1 : concurrency;
   const queue = items.slice();
   async function worker() {
     while (queue.length > 0) {
@@ -2486,9 +2524,12 @@ async function syncRecordsToCloudBatch(items, concurrency = 4) {
       } catch (err) {
         console.error("Auto-sync error during batch sync:", err);
       }
+      if (tgActive && queue.length > 0) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
     }
   }
-  const workerCount = Math.min(concurrency, queue.length);
+  const workerCount = Math.min(effectiveConcurrency, queue.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 }
 
@@ -3056,11 +3097,114 @@ function downloadDoc(idx, type) {
   }
 }
 
+async function renderPdfDataUrlToViewerPages(dataUrl) {
+  const parts = dataUrl.split(';base64,');
+  const base64Data = parts[1] || parts[0];
+  const binary = atob(base64Data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
+  const pages = [];
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1.5 });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+    pages.push({
+      data: canvas.toDataURL('image/jpeg', 0.8),
+      width: viewport.width,
+      height: viewport.height
+    });
+  }
+  return pages;
+}
+
+async function resolveDocumentToRenderable(doc) {
+  if (!doc) return { kind: 'empty' };
+
+  if (doc.localOnly && !doc.data && !doc.url && !doc.tgFileId) {
+    return { kind: 'missingLocal' };
+  }
+
+  // Case 1: Pre-rendered multi-page pages array (instant local render)
+  if (doc.pages && doc.pages.length > 0) {
+    return { kind: 'pages', pages: doc.pages };
+  }
+
+  // Case 2: Base64 image
+  if (doc.data && (doc.data.startsWith('data:image/') || getDocType(doc).startsWith('image/'))) {
+    return { kind: 'pages', pages: [{ data: doc.data, width: 800, height: 600 }] };
+  }
+
+  // Case 3: Base64 PDF (legacy inline uploads)
+  if (doc.data && (doc.data.startsWith('data:application/pdf') || getDocType(doc) === 'application/pdf')) {
+    return { kind: 'pages', pages: await renderPdfDataUrlToViewerPages(doc.data) };
+  }
+
+  // Case 4: Stored in Private Telegram Channel via Cloudflare Worker
+  if (doc.tgFileId) {
+    showToast("📨 Loading document from Telegram Vault...");
+    const fetched = await fetchDocFromTelegram(doc);
+    if (fetched.kind === 'pages') {
+      doc.pages = fetched.pages;
+      return { kind: 'pages', pages: fetched.pages };
+    }
+    doc.data = fetched.dataUrl;
+    if (fetched.dataUrl.startsWith('data:image/') || getDocType(doc).startsWith('image/')) {
+      const pages = [{ data: fetched.dataUrl, width: 800, height: 600 }];
+      doc.pages = pages;
+      return { kind: 'pages', pages };
+    }
+    if (fetched.dataUrl.startsWith('data:application/pdf') || getDocType(doc) === 'application/pdf') {
+      const pages = await renderPdfDataUrlToViewerPages(fetched.dataUrl);
+      doc.pages = pages;
+      return { kind: 'pages', pages };
+    }
+    return { kind: 'empty' };
+  }
+
+  // Case 5: Multi-page document stored in cloud as JSON URL
+  if (doc.isMultiPageCloud && doc.url) {
+    showToast("☁️ Loading pages from cloud...");
+    let jsonStr;
+    if (storageCloud) {
+      try {
+        const ref = storageCloud.refFromURL(doc.url);
+        const blob = await ref.getBlob();
+        jsonStr = await blob.text();
+      } catch (sdkErr) {
+        console.warn("Storage SDK getBlob failed, falling back to fetch:", sdkErr);
+        const response = await fetch(doc.url);
+        if (!response.ok) throw new Error(response.statusText);
+        jsonStr = await response.text();
+      }
+    } else {
+      const response = await fetch(doc.url);
+      if (!response.ok) throw new Error(response.statusText);
+      jsonStr = await response.text();
+    }
+    const pages = JSON.parse(jsonStr);
+    doc.pages = pages;
+    return { kind: 'pages', pages };
+  }
+
+  // Case 6: Direct Cloud URL (Firebase Storage / Google Drive)
+  if (doc.url) {
+    return { kind: 'cloudLink', url: doc.url };
+  }
+
+  return { kind: 'empty' };
+}
+
 async function loadAndShowDocumentInViewer(doc, clientName) {
   currentViewerDoc = doc;
   currentViewerClientName = clientName;
 
-  // Set title
   document.getElementById('docViewerTitle').innerHTML = `<i class="fa-solid fa-file-invoice" style="color:var(--accent);"></i> ${escapeHtml(getDocName(doc))} — ${escapeHtml(clientName)}`;
 
   const pagesContainer = document.getElementById('docViewerPagesContainer');
@@ -3070,98 +3214,24 @@ async function loadAndShowDocumentInViewer(doc, clientName) {
   openModal('documentViewerModal');
 
   try {
-    let pagesToRender = [];
+    const resolved = await resolveDocumentToRenderable(doc);
 
-    if (doc.localOnly && !doc.data && !doc.url) {
+    if (resolved.kind === 'missingLocal') {
       throw new Error("This file is stored only on the device that uploaded it.");
     }
 
-    // Case 0: Multi-page document stored in cloud as JSON
-    if (doc.isMultiPageCloud && doc.url) {
-      showToast("☁️ Loading pages from cloud...");
-      let jsonStr;
-      if (storageCloud) {
-        try {
-          const ref = storageCloud.refFromURL(doc.url);
-          const blob = await ref.getBlob();
-          jsonStr = await blob.text();
-        } catch (sdkErr) {
-          console.warn("Storage SDK getBlob failed, falling back to fetch:", sdkErr);
-          const response = await fetch(doc.url);
-          if (!response.ok) throw new Error(response.statusText);
-          jsonStr = await response.text();
-        }
-      } else {
-        const response = await fetch(doc.url);
-        if (!response.ok) throw new Error(response.statusText);
-        jsonStr = await response.text();
-      }
-
-      pagesToRender = JSON.parse(jsonStr);
-      currentViewerDoc.pages = pagesToRender;
-    }
-    // Case 1: Pre-rendered multi-page pages array
-    else if (doc.pages && doc.pages.length > 0) {
-      pagesToRender = doc.pages;
-    }
-    // Case 2: Base64 image
-    else if (doc.data && (doc.data.startsWith('data:image/') || getDocType(doc).startsWith('image/'))) {
-      pagesToRender = [{
-        data: doc.data,
-        width: 800,
-        height: 600
-      }];
-      // Update currentViewerDoc with pages array so download buttons work
-      currentViewerDoc.pages = pagesToRender;
-    }
-    // Case 3: Base64 PDF (old uploads)
-    else if (doc.data && (doc.data.startsWith('data:application/pdf') || getDocType(doc) === 'application/pdf')) {
-      showToast("📄 Rendering PDF pages...");
-      const parts = doc.data.split(';base64,');
-      const base64Data = parts[1] || parts[0];
-      const binary = atob(base64Data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-
-      const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
-      const numPages = pdf.numPages;
-      pagesToRender = [];
-
-      for (let pageNum = 1; pageNum <= numPages; pageNum++) {
-        const page = await pdf.getPage(pageNum);
-        const viewport = page.getViewport({ scale: 1.5 });
-        const canvas = document.createElement('canvas');
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        const ctx = canvas.getContext('2d');
-
-        await page.render({ canvasContext: ctx, viewport: viewport }).promise;
-        pagesToRender.push({
-          data: canvas.toDataURL('image/jpeg', 0.8),
-          width: viewport.width,
-          height: viewport.height
-        });
-      }
-      // Update currentViewerDoc with pages array so download buttons work
-      currentViewerDoc.pages = pagesToRender;
-    }
-    // Case 4: Cloud URL (firebase storage/google drive)
-    else if (doc.url) {
+    if (resolved.kind === 'cloudLink') {
       pagesContainer.innerHTML = buildCloudPreviewHtml(doc);
-
-      // Enable PDF download button since it's a cloud link
       document.getElementById('btnDownloadPdf').style.display = 'inline-flex';
       return;
     }
 
-    // If no pages were rendered, show error
+    const pagesToRender = resolved.kind === 'pages' ? resolved.pages : [];
     if (pagesToRender.length === 0) {
       throw new Error("No pages found or could not render document.");
     }
 
-    // Enable PDF download button
+    currentViewerDoc.pages = pagesToRender;
     document.getElementById('btnDownloadPdf').style.display = 'inline-flex';
 
     pagesContainer.innerHTML = pagesToRender.map((page, pIdx) => {
@@ -3206,79 +3276,29 @@ async function showCombinedKycViewer(docs, clientName) {
       if (!doc) continue;
 
       let pages = [];
-      if (doc.localOnly && !doc.data && !doc.url) {
-        pages = [{
-          isMissingLocal: true,
-          name: getDocName(doc)
-        }];
-      } else if (doc.pages && doc.pages.length > 0) {
-        pages = doc.pages;
-      } else if (doc.isMultiPageCloud && doc.url) {
-        try {
-          let jsonStr;
-          if (storageCloud) {
-            try {
-              const ref = storageCloud.refFromURL(doc.url);
-              const blob = await ref.getBlob();
-              jsonStr = await blob.text();
-            } catch (sdkErr) {
-              console.warn("Storage SDK getBlob failed, falling back to fetch:", sdkErr);
-              const response = await fetch(doc.url);
-              if (response.ok) jsonStr = await response.text();
-            }
-          } else {
-            const response = await fetch(doc.url);
-            if (response.ok) jsonStr = await response.text();
-          }
-          if (jsonStr) {
-            pages = JSON.parse(jsonStr);
-          }
-        } catch (fetchErr) {
-          console.warn("Failed to fetch cloud KYC pages:", fetchErr);
+      try {
+        const resolved = await resolveDocumentToRenderable(doc);
+        if (resolved.kind === 'missingLocal') {
+          pages = [{ isMissingLocal: true, name: getDocName(doc) }];
+        } else if (resolved.kind === 'pages') {
+          pages = resolved.pages;
+        } else if (resolved.kind === 'cloudLink') {
+          pages = [{ isCloudLink: true, url: resolved.url, name: getDocName(doc), doc }];
         }
-      } else if (doc.data && (doc.data.startsWith('data:image/') || getDocType(doc).startsWith('image/'))) {
-        pages = [{ data: doc.data, width: 800, height: 600 }];
-      } else if (doc.data && (doc.data.startsWith('data:application/pdf') || getDocType(doc) === 'application/pdf')) {
-        const parts = doc.data.split(';base64,');
-        const base64Data = parts[1] || parts[0];
-        const binary = atob(base64Data);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
-        }
-        const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
-        for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-          const page = await pdf.getPage(pageNum);
-          const viewport = page.getViewport({ scale: 1.5 });
-          const canvas = document.createElement('canvas');
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          const ctx = canvas.getContext('2d');
-          await page.render({ canvasContext: ctx, viewport: viewport }).promise;
-          pages.push({
-            data: canvas.toDataURL('image/jpeg', 0.8),
-            width: viewport.width,
-            height: viewport.height
-          });
-        }
-      } else if (doc.url) {
-        pages = [{
-          isCloudLink: true,
-          url: doc.url,
-          name: getDocName(doc),
-          doc: doc
-        }];
+      } catch (docErr) {
+        console.warn("Failed to resolve KYC doc:", docErr);
+        pages = [{ isErrorMsg: true, name: getDocName(doc), error: docErr.message || 'Could not load document.' }];
       }
 
       pages.forEach(p => {
-        p.docName = getDocName(doc);
-        combinedPages.push(p);
+        const copy = { ...p, docName: getDocName(doc) };
+        combinedPages.push(copy);
       });
     }
 
     currentViewerDoc = {
       name: `${clientName}_KYC_Documents.pdf`,
-      pages: combinedPages.filter(p => !p.isCloudLink)
+      pages: combinedPages.filter(p => !p.isCloudLink && !p.isMissingLocal && !p.isErrorMsg)
     };
 
     if (currentViewerDoc.pages.length > 0) {
@@ -3296,12 +3316,13 @@ async function showCombinedKycViewer(docs, clientName) {
         `;
       }
 
-      if (page.isMissingLocal) {
+      if (page.isMissingLocal || page.isErrorMsg) {
+        const msg = page.isErrorMsg ? page.error : 'This file is stored only on the device that uploaded it.';
         return `
           <div style="background: #1e2530; padding: 18px; border-radius: 8px; border: 1px solid var(--border); width: 100%; max-width: 600px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); margin-bottom:15px; text-align: center;">
             <i class="fa-solid fa-shield-halved fa-2x" style="color: var(--orange); margin-bottom: 8px;"></i>
             <div style="font-size: 12px; font-weight: 600; color: var(--text);">${escapeHtml(page.name)}</div>
-            <p style="font-size: 11px; color: var(--text-muted); margin-top: 8px;">This file is stored only on the device that uploaded it.</p>
+            <p style="font-size: 11px; color: var(--text-muted); margin-top: 8px;">${escapeHtml(msg)}</p>
           </div>
         `;
       }
@@ -3331,7 +3352,7 @@ async function showCombinedKycViewer(docs, clientName) {
   }
 }
 
-function triggerFileDownload(doc, clientName) {
+async function triggerFileDownload(doc, clientName) {
   if (!doc) return;
   if (doc.url) {
     const safeUrl = sanitizeSafeUrl(doc.url);
@@ -3345,8 +3366,23 @@ function triggerFileDownload(doc, clientName) {
     return;
   }
 
-  if (doc.localOnly || !doc.data) {
-    showToast("⚠️ This file is stored locally on the device that uploaded it (Cloud Storage is disabled). Please ask them to share it directly or upgrade the Firebase plan.", true);
+  if (doc.tgFileId && !doc.data && !doc.pages) {
+    try {
+      const fetched = await fetchDocFromTelegram(doc);
+      if (fetched.kind === 'pages') {
+        currentViewerDoc = { ...doc, pages: fetched.pages };
+        downloadAllPagesAsPdf();
+        return;
+      }
+      doc.data = fetched.dataUrl;
+    } catch (tgErr) {
+      showToast(`❌ ${tgErr.message || 'Telegram download failed'}`, true);
+      return;
+    }
+  }
+
+  if ((doc.localOnly && !doc.data) || !doc.data) {
+    showToast("⚠️ This file is stored locally on the device that uploaded it (Cloud Storage is disabled).", true);
     logActivity(`⚠️ Failed to download document: ${doc.name} (stored locally on uploading device)`, "err");
     return;
   }
@@ -3740,6 +3776,25 @@ async function submitEditEntry() {
   };
 }
 
+function deletePolicyCloudAttachments(dbId, item) {
+  if (storageCloud) {
+    storageCloud.ref().child(`policies/${dbId}/policy_doc`).delete().catch(()=>{});
+    const docs = Array.isArray(item && item.kyc_docs) ? item.kyc_docs : [];
+    docs.forEach((doc, dIdx) => {
+      storageCloud.ref().child(`policies/${dbId}/kyc_doc_${dIdx}`).delete().catch(()=>{});
+    });
+  }
+  if (isTelegramStorageEnabled() && item) {
+    if (item.policy_doc && item.policy_doc.tgMsgId) {
+      deleteTelegramMessage(item.policy_doc.tgMsgId).catch(()=>{});
+    }
+    const kycDocs = Array.isArray(item.kyc_docs) ? item.kyc_docs : (item.kyc_doc ? [item.kyc_doc] : []);
+    kycDocs.forEach(d => {
+      if (d && d.tgMsgId) deleteTelegramMessage(d.tgMsgId).catch(()=>{});
+    });
+  }
+}
+
 function deleteEntry(idx) {
   if (confirm(`Are you absolutely sure you want to delete the record for ${DATA[idx].name}?`)) {
     const itemToDelete = DATA[idx];
@@ -3756,13 +3811,7 @@ function deleteEntry(idx) {
       const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
       if (isCloudEnabled && firebaseInitialized) {
         dbCloud.collection("policies").doc(String(dbId)).delete().catch(()=>{});
-        if (storageCloud) {
-          storageCloud.ref().child(`policies/${dbId}/policy_doc`).delete().catch(()=>{});
-          const docs = Array.isArray(itemToDelete.kyc_docs) ? itemToDelete.kyc_docs : [];
-          docs.forEach((doc, dIdx) => {
-            storageCloud.ref().child(`policies/${dbId}/kyc_doc_${dIdx}`).delete().catch(()=>{});
-          });
-        }
+        deletePolicyCloudAttachments(dbId, itemToDelete);
       }
 
       DATA.splice(idx, 1);
@@ -3799,13 +3848,7 @@ function deleteSelected() {
       const isCloudEnabled = storage.getItem('MMC_FIREBASE_ENABLED') === "true";
       if (isCloudEnabled && firebaseInitialized) {
         dbCloud.collection("policies").doc(String(dbId)).delete().catch(()=>{});
-        if (storageCloud) {
-          storageCloud.ref().child(`policies/${dbId}/policy_doc`).delete().catch(()=>{});
-          const docs = Array.isArray(item.kyc_docs) ? item.kyc_docs : [];
-          docs.forEach((doc, dIdx) => {
-            storageCloud.ref().child(`policies/${dbId}/kyc_doc_${dIdx}`).delete().catch(()=>{});
-          });
-        }
+        deletePolicyCloudAttachments(dbId, item);
       }
     });
 
@@ -4445,7 +4488,7 @@ function renderTable(sentSet) {
     // Document Button Builders
     let policyBtn = '';
     if (item.policy_doc) {
-      const isLocalMissing = item.policy_doc.localOnly && !item.policy_doc.data;
+      const isLocalMissing = item.policy_doc.localOnly && !item.policy_doc.data && !item.policy_doc.tgFileId && !item.policy_doc.url;
       if (isLocalMissing) {
         policyBtn = `<button class="btn-doc local-missing" onclick="downloadDoc(${item.originalIdx}, 'policy')" title="Policy PDF stored locally on uploading device only (not synced to cloud)"><i class="fa-solid fa-shield-halved"></i></button>`;
       } else {
@@ -4462,8 +4505,8 @@ function renderTable(sentSet) {
       const kycCount = kycList.length;
       const kycTitle = escapeHtml(kycList.map(d => getDocName(d)).join(', '));
 
-      const allLocalMissing = kycList.every(d => d.localOnly && !d.data);
-      const someLocalMissing = kycList.some(d => d.localOnly && !d.data);
+      const allLocalMissing = kycList.every(d => d.localOnly && !d.data && !d.tgFileId && !d.url);
+      const someLocalMissing = kycList.some(d => d.localOnly && !d.data && !d.tgFileId && !d.url);
 
       if (allLocalMissing) {
         kycBtn = `<button class="btn-doc local-missing" onclick="downloadDoc(${item.originalIdx}, 'kyc')" title="KYC files stored locally on uploading device only (not synced to cloud)"><i class="fa-solid fa-shield-halved"></i><span style="font-size:8px;position:absolute;bottom:-2px;right:-2px;background:var(--orange);color:#fff;border-radius:50%;width:13px;height:13px;display:flex;align-items:center;justify-content:center;font-weight:bold;border:1px solid #161b22;">${kycCount}</span></button>`;
@@ -5128,6 +5171,13 @@ function openSecuritySettingsModal() {
   document.getElementById('settingsGoogleDriveWebAppUrl').value = storage.getItem('MMC_GDRIVE_WEBAPP_URL') || '';
   document.getElementById('settingsGoogleDriveFolderId').value = storage.getItem('MMC_GDRIVE_FOLDER_ID') || '';
 
+  // Load Telegram Storage Config
+  const tgEnabled = storage.getItem('MMC_TG_ENABLED') === "true";
+  document.getElementById('settingsTelegramEnabled').checked = tgEnabled;
+  toggleTelegramInputs(tgEnabled);
+  document.getElementById('settingsTelegramWorkerUrl').value = storage.getItem('MMC_TG_WORKER_URL') || '';
+  document.getElementById('settingsTelegramAccessSecret').value = storage.getItem('MMC_TG_ACCESS_SECRET') || '';
+
   openModal('securitySettingsModal');
 }
 
@@ -5155,6 +5205,31 @@ function saveSecuritySettings() {
   storage.setItem('MMC_GDRIVE_WEBAPP_URL', gdUrlRaw);
   storage.setItem('MMC_GDRIVE_FOLDER_ID', document.getElementById('settingsGoogleDriveFolderId').value.trim());
 
+  // Save Telegram Document Storage configuration
+  const tgEnabled = document.getElementById('settingsTelegramEnabled').checked;
+  const tgUrlRaw = document.getElementById('settingsTelegramWorkerUrl').value.trim().replace(/\/+$/, '');
+  const tgSecretRaw = document.getElementById('settingsTelegramAccessSecret').value.trim();
+  if (tgEnabled) {
+    if (!tgUrlRaw || !tgSecretRaw) {
+      showToast("❌ Enter both the Cloudflare Worker URL and Access Secret.", true);
+      return;
+    }
+    try {
+      const parsedTg = new URL(tgUrlRaw);
+      const isLocal = parsedTg.hostname === 'localhost' || parsedTg.hostname === '127.0.0.1';
+      if (parsedTg.protocol !== 'https:' && !(isLocal && parsedTg.protocol === 'http:')) {
+        showToast("❌ Cloudflare Worker URL must use https://", true);
+        return;
+      }
+    } catch (e) {
+      showToast("❌ Invalid Cloudflare Worker URL.", true);
+      return;
+    }
+  }
+  storage.setItem('MMC_TG_ENABLED', tgEnabled ? "true" : "false");
+  storage.setItem('MMC_TG_WORKER_URL', tgUrlRaw);
+  storage.setItem('MMC_TG_ACCESS_SECRET', tgSecretRaw);
+
   // Re-initialize Firebase if enabled
   if (fbEnabled) {
     if (!cloudUnsubscribe && dbInstance) {
@@ -5176,6 +5251,7 @@ function saveSecuritySettings() {
 // GOOGLE FIREBASE CLOUD SYNC CONTROLLER
 // ==============================================
 let firebaseInitialized = false;
+let firestorePersistenceAttempted = false;
 let dbCloud = null;
 let storageCloud = null;
 
@@ -5189,6 +5265,12 @@ function initFirebase() {
       firebase.initializeApp(firebaseConfig);
     }
     dbCloud = firebase.firestore();
+    if (!firestorePersistenceAttempted && typeof dbCloud.enablePersistence === 'function') {
+      firestorePersistenceAttempted = true;
+      dbCloud.enablePersistence({ synchronizeTabs: true }).catch(err => {
+        console.warn("Firestore persistence unavailable:", err && err.code);
+      });
+    }
     storageCloud = firebase.storage();
     firebaseInitialized = true;
     logActivity("☁️ Google Firebase Cloud Sync initialized successfully.", "info");
@@ -5217,6 +5299,164 @@ function toggleGoogleDriveInputs(enabled) {
   if (fields) {
     fields.style.display = enabled ? 'block' : 'none';
   }
+}
+
+function toggleTelegramInputs(enabled) {
+  const fields = document.getElementById('telegramFields');
+  if (fields) {
+    fields.style.display = enabled ? 'block' : 'none';
+  }
+}
+
+function getTelegramConfig() {
+  return {
+    enabled: storage.getItem('MMC_TG_ENABLED') === "true",
+    workerUrl: (storage.getItem('MMC_TG_WORKER_URL') || '').trim().replace(/\/+$/, ''),
+    accessSecret: (storage.getItem('MMC_TG_ACCESS_SECRET') || '').trim()
+  };
+}
+
+function isTelegramStorageEnabled() {
+  const cfg = getTelegramConfig();
+  return Boolean(cfg.enabled && cfg.workerUrl && cfg.accessSecret);
+}
+
+async function testTelegramConnection() {
+  const workerUrl = document.getElementById('settingsTelegramWorkerUrl').value.trim().replace(/\/+$/, '');
+  const accessSecret = document.getElementById('settingsTelegramAccessSecret').value.trim();
+  if (!workerUrl || !accessSecret) {
+    showToast("❌ Enter both Worker URL and Access Secret first.", true);
+    return;
+  }
+
+  showToast("📨 Testing Telegram Worker connection...");
+  try {
+    const res = await fetch(`${workerUrl}/ping`, {
+      method: 'GET',
+      headers: { 'X-MMC-Secret': accessSecret }
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    showToast(`✅ Connected to @${data.botUsername} (${data.channelTitle})`);
+    logActivity(`📨 Telegram connected: @${data.botUsername} → ${data.channelTitle}`, "info");
+  } catch (err) {
+    console.error("Telegram test connection error:", err);
+    showToast(`❌ Telegram connection failed: ${err.message}`, true);
+  }
+}
+
+function docToUploadBlob(doc) {
+  const baseName = getDocName(doc);
+  if (doc.isMultiPage || (Array.isArray(doc.pages) && doc.pages.length > 0)) {
+    const jsonStr = JSON.stringify(doc.pages || []);
+    const dotIdx = baseName.lastIndexOf('.');
+    const stem = dotIdx > 0 ? baseName.substring(0, dotIdx) : baseName;
+    return {
+      blob: new Blob([jsonStr], { type: 'application/json' }),
+      fileName: `${stem}_pages.json`,
+      mimeType: 'application/json',
+      isMultiPagePayload: true
+    };
+  }
+  const parts = String(doc.data || '').split(',');
+  const base64Data = parts[1] || parts[0] || '';
+  const mimeType = doc.type || 'application/octet-stream';
+  const binary = atob(base64Data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return {
+    blob: new Blob([bytes], { type: mimeType }),
+    fileName: baseName,
+    mimeType,
+    isMultiPagePayload: false
+  };
+}
+
+async function uploadDocToTelegram(doc, caption = '') {
+  const cfg = getTelegramConfig();
+  if (!cfg.enabled || !cfg.workerUrl || !cfg.accessSecret) {
+    throw new Error("Telegram Document Storage is not configured.");
+  }
+
+  const payload = docToUploadBlob(doc);
+  const MAX_RETRIES = 3;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const formData = new FormData();
+    formData.append('file', payload.blob, payload.fileName);
+    if (caption) formData.append('caption', caption);
+
+    const res = await fetch(`${cfg.workerUrl}/upload`, {
+      method: 'POST',
+      headers: { 'X-MMC-Secret': cfg.accessSecret },
+      body: formData
+    });
+    const result = await res.json().catch(() => ({}));
+
+    if (res.status === 429 && attempt < MAX_RETRIES) {
+      const waitSec = Math.min(30, Math.max(2, Number(result.retryAfter) || 5));
+      await new Promise(resolve => setTimeout(resolve, waitSec * 1000));
+      continue;
+    }
+
+    if (!res.ok || !result.success || !result.fileId) {
+      throw new Error(result.error || `Telegram upload failed (${res.status})`);
+    }
+
+    return {
+      fileId: result.fileId,
+      messageId: result.messageId,
+      isMultiPageTelegram: payload.isMultiPagePayload
+    };
+  }
+  throw new Error("Telegram upload rate-limited after retries.");
+}
+
+async function fetchDocFromTelegram(doc) {
+  const cfg = getTelegramConfig();
+  if (!cfg.workerUrl || !cfg.accessSecret) {
+    throw new Error("Configure Telegram Worker URL & Access Secret in Settings to view this document.");
+  }
+
+  const res = await fetch(`${cfg.workerUrl}/file?fileId=${encodeURIComponent(doc.tgFileId)}`, {
+    method: 'GET',
+    headers: { 'X-MMC-Secret': cfg.accessSecret }
+  });
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => ({}));
+    throw new Error(errJson.error || `Failed to fetch Telegram file (${res.status})`);
+  }
+
+  if (doc.isMultiPageTelegram) {
+    const jsonText = await res.text();
+    return { kind: 'pages', pages: JSON.parse(jsonText) };
+  }
+
+  const blob = await res.blob();
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = e => resolve(e.target.result);
+    reader.onerror = () => reject(new Error("Failed to read fetched file."));
+    reader.readAsDataURL(blob);
+  });
+  return { kind: 'dataUrl', dataUrl, mimeType: blob.type || getDocType(doc) };
+}
+
+async function deleteTelegramMessage(messageId) {
+  if (!messageId || !isTelegramStorageEnabled()) return;
+  const cfg = getTelegramConfig();
+  await fetch(`${cfg.workerUrl}/delete`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-MMC-Secret': cfg.accessSecret
+    },
+    body: JSON.stringify({ messageId })
+  });
 }
 
 async function testFirebaseCloudConnection() {
@@ -5258,18 +5498,7 @@ async function clearCloudDatabase() {
         const data = doc.data();
 
         batch.delete(doc.ref);
-
-        // Delete files from storage if we have storageCloud
-        if (storageCloud) {
-          if (data.policy_doc) {
-            storageCloud.ref().child(`policies/${dbId}/policy_doc`).delete().catch(()=>{});
-          }
-          if (Array.isArray(data.kyc_docs)) {
-            data.kyc_docs.forEach((docItem, dIdx) => {
-              storageCloud.ref().child(`policies/${dbId}/kyc_doc_${dIdx}`).delete().catch(()=>{});
-            });
-          }
-        }
+        deletePolicyCloudAttachments(dbId, data);
       }
 
       await batch.commit();
@@ -5381,13 +5610,14 @@ async function uploadPolicyToFirebase(entry) {
   let usedBudget = 0;
 
   const isGoogleDrive = storage.getItem('MMC_GDRIVE_ENABLED') === "true";
+  const isTelegram = isTelegramStorageEnabled();
+  const docCaption = `${entry.name || 'Client'} | ${entry.plate || ''} | ${entry.policy_no || ''}`.trim();
 
   /**
    * Process a single file for cloud storage.
    *
-   * ALWAYS measures size — even for existing docs (no isNew flag).
-   * Old records uploaded before compression fixes may be oversized; they get
-   * re-compressed inline here so they never exceed the 1 MB Firestore limit.
+   * When Telegram Document Storage is enabled, uploads all new/un-offloaded docs
+   * to Telegram regardless of size so Firestore only stores lightweight metadata.
    *
    * Returns { cloudDoc, localDoc, size }
    *   cloudDoc → sanitized and size-safe version for Firestore
@@ -5399,6 +5629,45 @@ async function uploadPolicyToFirebase(entry) {
 
     const cleanDoc = { ...doc };
     delete cleanDoc.isNew;
+
+    // ── Telegram Channel Storage (All sizes, metadata-only in Firestore) ──────
+    if (isTelegram) {
+      if (!doc.isNew && cleanDoc.tgFileId) {
+        return {
+          cloudDoc: {
+            name: cleanDoc.name || 'Document',
+            type: cleanDoc.type || '',
+            isMultiPageTelegram: !!cleanDoc.isMultiPageTelegram,
+            tgFileId: cleanDoc.tgFileId,
+            ...(cleanDoc.tgMsgId !== undefined ? { tgMsgId: cleanDoc.tgMsgId } : {})
+          },
+          localDoc: cleanDoc,
+          size: 0
+        };
+      }
+
+      if (cleanDoc.data || (Array.isArray(cleanDoc.pages) && cleanDoc.pages.length > 0)) {
+        try {
+          showToast(`📨 Uploading ${cleanDoc.name || 'document'} to Telegram...`);
+          const tgRes = await uploadDocToTelegram(cleanDoc, `${docCaption} (${cleanDoc.name || 'doc'})`);
+          const tgMeta = {
+            name: cleanDoc.name || 'Document',
+            type: cleanDoc.type || '',
+            isMultiPageTelegram: tgRes.isMultiPageTelegram,
+            tgFileId: tgRes.fileId,
+            tgMsgId: tgRes.messageId
+          };
+          return {
+            cloudDoc: tgMeta,
+            localDoc: { ...cleanDoc, ...tgMeta },
+            size: 0
+          };
+        } catch (tgErr) {
+          console.warn(`Telegram upload failed for ${storagePath}, falling back:`, tgErr);
+          showToast(`⚠️ Telegram upload failed (${tgErr.message}); using fallback.`, true);
+        }
+      }
+    }
 
     // Measure actual binary payload size
     const size = cleanDoc.isMultiPage
@@ -5608,25 +5877,7 @@ function uploadBase64ToStorage(path, doc) {
       return;
     }
     const storageRef = storageCloud.ref().child(path);
-    let blob;
-    let mime;
-
-    if (doc.isMultiPage || doc.pages) {
-      const jsonStr = JSON.stringify(doc.pages);
-      mime = 'application/json';
-      blob = new Blob([jsonStr], { type: mime });
-    } else {
-      const parts = doc.data.split(',');
-      const base64Data = parts[1];
-      mime = doc.type || 'application/octet-stream';
-
-      const binary = atob(base64Data);
-      const array = [];
-      for (let i = 0; i < binary.length; i++) {
-        array.push(binary.charCodeAt(i));
-      }
-      blob = new Blob([new Uint8Array(array)], { type: mime });
-    }
+    const { blob } = docToUploadBlob(doc);
 
     const uploadTask = storageRef.put(blob);
     uploadTask.on('state_changed',
@@ -5673,10 +5924,14 @@ async function syncLocalToCloud() {
   let successCount = 0;
   showToast(`Starting upload of ${DATA.length} local records to Cloud...`);
 
+  const tgActive = isTelegramStorageEnabled();
   for (let i = 0; i < DATA.length; i++) {
     try {
       await uploadPolicyToFirebase(DATA[i]);
       successCount++;
+      if (tgActive && i < DATA.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
     } catch(err) {
       console.error(`Sync error on item ${i}:`, err);
     }
